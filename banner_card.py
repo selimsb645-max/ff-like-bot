@@ -41,6 +41,9 @@ ICON_APIS = [
     # ff-assets repo's avatars/ library serves head-pic IDs directly and
     # is verified working (e.g. 902049012). Keep the old ones as backup.
     "https://raw.githubusercontent.com/pankaj07-ux/ff-assets/main/avatars/{}.png",
+    # Duenss/clothers carries a square item icon for (nearly) every item ID,
+    # including banners the ff-assets wide-art library lacks.
+    "https://raw.githubusercontent.com/Duenss/clothers/main/AVATARES/imagenes/{}.png",
     "https://www.dl.cdn.freefireofficial.com/icons/{}.png",
     "https://ff-item.netlify.app/icons/{}.png",
     "https://iconapi.wasmer.app/{}",
@@ -142,17 +145,40 @@ def _cached_banner_bytes(item_id):
 
 
 def get_banner(item_id, fallback_id):
-    """Prefer the actual banner artwork; use an icon only as a last resort."""
-    for iid in dict.fromkeys((str(item_id), str(fallback_id))):
-        raw = _cached_banner_bytes(iid)
-        if raw:
-            try:
-                with Image.open(io.BytesIO(raw)) as im:
-                    return im.convert("RGBA"), iid
-            except (OSError, ValueError):
-                pass
-    logger.warning("Full banner artwork unavailable; falling back to item icon")
-    return get_icon(item_id, fallback_id)
+    """Return (image, used_id, mode). Prefer the player's own wide banner
+    artwork ('fit'); if the wide-art library lacks it, cover-crop the
+    player's own banner item icon ('cover') — still their real banner
+    design — and only then fall back to the default banner's artwork."""
+    item_id, fallback_id = str(item_id), str(fallback_id)
+    raw = _cached_banner_bytes(item_id)
+    if raw:
+        try:
+            with Image.open(io.BytesIO(raw)) as im:
+                return im.convert("RGBA"), item_id, "fit"
+        except (OSError, ValueError):
+            pass
+    icon, used = get_icon(item_id, item_id)
+    if icon is not None:
+        logger.warning(f"Wide art for banner {item_id} unavailable; "
+                       "cover-cropping its item icon")
+        # Item icons present the banner inside an item card; crop to the
+        # card's art region first so the window shows the banner design
+        # itself rather than the whole card.
+        iw, ih = icon.size
+        icon = icon.crop((int(iw * 0.10), int(ih * 0.20),
+                          int(iw * 0.95), int(ih * 0.74)))
+        return icon, used, "cover"
+    raw = _cached_banner_bytes(fallback_id)
+    if raw:
+        try:
+            with Image.open(io.BytesIO(raw)) as im:
+                return im.convert("RGBA"), fallback_id, "fit"
+        except (OSError, ValueError):
+            pass
+    icon, used = get_icon(fallback_id, fallback_id)
+    if icon is not None:
+        return icon, used, "cover"
+    return None, item_id, "fit"
 
 
 # ═══════════════════════════════════════════════════════════════
@@ -210,7 +236,7 @@ def make_banner(info):
     with ThreadPoolExecutor(max_workers=2) as pool:
         fb = pool.submit(get_banner, banner_id, DEFAULT_BANNER_ID)
         fa = pool.submit(get_icon, avatar_id, DEFAULT_AVATAR_ID)
-        banner_img, banner_used = fb.result()
+        banner_img, banner_used, banner_mode = fb.result()
         avatar_img, avatar_used = fa.result()
 
     frame = load_frame()
@@ -222,17 +248,23 @@ def make_banner(info):
         x0, y0, x1, y1 = AVATAR_BOX
         canvas.alpha_composite(cover(avatar_img, x1 - x0, y1 - y0), (x0, y0))
 
-    # ─── Banner — full artwork in its window ───
+    # ─── Banner — full artwork in its window (cover-crop if only the
+    #     banner's square item icon was available) ───
     if banner_img is not None:
         x0, y0, x1, y1 = BANNER_BOX
-        canvas.alpha_composite(fit_banner(banner_img, x1 - x0, y1 - y0), (x0, y0))
+        if banner_mode == "cover":
+            placed = cover(banner_img, x1 - x0, y1 - y0)
+        else:
+            placed = fit_banner(banner_img, x1 - x0, y1 - y0)
+        canvas.alpha_composite(placed, (x0, y0))
 
     # ─── Frame overlay ───
     canvas.alpha_composite(frame)
 
     logger.info(f"Banner card: banner={banner_used} avatar={avatar_used} size={W}x{H}")
     print(f"[banner-card] requested banner={banner_id} avatar={avatar_id} "
-          f"-> used banner={banner_used} avatar={avatar_used}", flush=True)
+          f"-> used banner={banner_used} ({banner_mode}) avatar={avatar_used}",
+          flush=True)
 
     out = io.BytesIO()
     canvas.save(out, format="PNG", optimize=True, compress_level=6)
