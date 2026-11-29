@@ -36,6 +36,11 @@ BANNER_APIS = [
 ]
 
 ICON_APIS = [
+    # 2026-11-29: the three original sources are all dead (official CDN
+    # unreachable, netlify mirror 404s, wasmer now paywalled 402) — the
+    # ff-assets repo's avatars/ library serves head-pic IDs directly and
+    # is verified working (e.g. 902049012). Keep the old ones as backup.
+    "https://raw.githubusercontent.com/pankaj07-ux/ff-assets/main/avatars/{}.png",
     "https://www.dl.cdn.freefireofficial.com/icons/{}.png",
     "https://ff-item.netlify.app/icons/{}.png",
     "https://iconapi.wasmer.app/{}",
@@ -226,6 +231,8 @@ def make_banner(info):
     canvas.alpha_composite(frame)
 
     logger.info(f"Banner card: banner={banner_used} avatar={avatar_used} size={W}x{H}")
+    print(f"[banner-card] requested banner={banner_id} avatar={avatar_id} "
+          f"-> used banner={banner_used} avatar={avatar_used}", flush=True)
 
     out = io.BytesIO()
     canvas.save(out, format="PNG", optimize=True, compress_level=6)

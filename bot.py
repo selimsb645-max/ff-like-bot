@@ -1180,6 +1180,8 @@ def cmd_banner(m):
             bot.edit_message_text(f"❌ Player not found{detail}{extra}",
                                   m.chat.id, msg.message_id)
             return
+        print(f"[banner] uid={target} banner_id={info.get('banner_id')} "
+              f"avatar_id={info.get('avatar_id')}", flush=True)
         png = banner_card.make_banner(info)
         bot.send_photo(m.chat.id, io.BytesIO(png),
                        caption=f"🖼️ <b>{info.get('name') or '—'}</b>  ·  UID <code>{target}</code>\n"
