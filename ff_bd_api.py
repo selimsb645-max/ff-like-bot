@@ -1279,6 +1279,35 @@ def get_banner_info(account_id: int, jwt: str = None) -> dict | None:
             "level": out.get(6), "exp": out.get(7), "likes": out.get(21),
             "banner_id": out.get(11), "avatar_id": out.get(12)}
 
+
+def visit_profile(account_id: int, jwt: str, base: str = None) -> bool:
+    """One profile 'visit': a single authenticated GetPlayerPersonalShow
+    request for the target, made with ONE pool account's JWT — the exact
+    call get_stats() makes. Opening a profile is what the game counts as
+    a visit, so one HTTP 200 from the server is one visit.
+
+    Everything stays inside this process: the JWT is one the bot minted
+    itself for its own pool (unlike the third-party visit APIs, which
+    ship the whole account pool to a seller-hosted JWT service on every
+    request). Returns True when the server answered 200, else False.
+
+    Uses the shared keep-alive client, so a bulk caller can fire visits
+    in parallel without a TLS handshake per account. `base` lets the
+    caller pass the per-account server base (see _api_base), mirroring
+    how send_like posts to each account's own login server.
+    """
+    import uid_generator_pb2 as ugp
+    m = ugp.uid_generator()
+    m.krishna_ = int(account_id)
+    m.teamXdarks = 1
+    payload = _enc(m.SerializeToString())
+    url = (base + "/GetPlayerPersonalShow") if base else profile_url()
+    try:
+        r = _client().post(url, headers=_headers(jwt, "OB53"), data=payload)
+        return r.status_code == 200
+    except Exception:
+        return False
+
 # ── Guild (clan) join ────────────────────────────────────────────────
 # Verified against the UNFAIR glory bot: endpoint is /RequestJoinClan and the
 # body is an AES-CBC encrypted `MyMessage{field_1: clan_id}` (octet-stream),

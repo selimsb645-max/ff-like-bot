@@ -50,6 +50,8 @@ USAGE_FILE = Path(__file__).parent / "like_usage.json"
 USAGE_LOCK = threading.Lock()
 LIKE_PER_TARGET = int(os.environ.get('LIKE_PER_TARGET', '0'))  # 0 = whole pool per target
 MAX_LIKES_PER_REQUEST = 500
+MAX_VISITS_PER_REQUEST = 100  # /visit cap: pool accounts viewing one profile per request
+VISIT_WORKERS = 24            # parallel profile reads in a visit run (same as the like flow)
 ADMIN_IDS = set(int(x) for x in os.environ.get("ADMIN_IDS", "").split(",") if x.strip())
 
 
@@ -314,7 +316,7 @@ def cancel_reminder(user_id):
 
 
 REFS_FILE = Path(__file__).parent / "refs.json"
-PENDING = {}  # user_id -> ("like"|"stats"|"profile", ts)
+PENDING = {}  # user_id -> ("like"|"stats"|"profile"|"visit", ts)
 LAST_UID = {}  # user_id -> last UID they sent
 
 
@@ -337,6 +339,9 @@ def build_menu():
     kb.add(
         types.InlineKeyboardButton("🏰 My Guild", callback_data="menu:guild"),
         types.InlineKeyboardButton("⚙️ My UID", callback_data="menu:myuid"),
+    )
+    kb.add(
+        types.InlineKeyboardButton("👀 Profile Visit", callback_data="menu:visit"),
     )
     kb.add(
         types.InlineKeyboardButton("🔗 Share & Refer", callback_data="menu:share"),
@@ -447,6 +452,78 @@ def run_like_flow(chat_id, target, user, skip_slot=False):
                                   f"❤️ Total Likes now: <b>{likes_after}</b>")
     else:
         bot.send_message(chat_id, f"✅ {sent} requests succeeded. Check /stats {target} to check.")
+
+
+def run_visit_flow(chat_id, target, user, skip_slot=False):
+    """Send profile visits to target: up to MAX_VISITS_PER_REQUEST pool
+    accounts each open the profile once (one authenticated
+    GetPlayerPersonalShow per account, via ff_bd_api.visit_profile).
+
+    Profiles expose no public visit counter, so the report counts the
+    visits the server accepted (HTTP 200) — it does not promise a number
+    the user can check somewhere, and says so by wording ("sent").
+    Shares the like flow's global/per-user slot: both flows draw on the
+    same pool and the same Garena rate limits.
+    """
+    if not skip_slot:
+        ok, wait = _like_slot_free(user.id)
+        if not ok:
+            try:
+                bot.send_message(chat_id, f"⏳ Like/visit system busy / cooling down. *{wait} seconds*, then try again.")
+            except Exception:
+                pass
+            return
+    try:
+        pool = ff_bd_api.get_pool()
+    except Exception as e:
+        bot.send_message(chat_id, f"❌ Error: {e}")
+        return
+    if not pool:
+        why = pool_problem_text()
+        bot.send_message(chat_id, "⏳ No visits sent — the token pool is empty right now."
+                         + (("\n\n" + why) if why else "\nTry again in 1–2 minutes."))
+        return
+    try:
+        s = ff_bd_api.get_stats(target, pool[0]["token"])
+    except Exception as e:
+        bot.send_message(chat_id, f"❌ Error: {e}")
+        return
+    if not s or s.get("error"):
+        err = (s or {}).get("error") or "no answer from the server"
+        why = pool_problem_text()
+        msg = f"❌ Could not visit <code>{target}</code> ({err})."
+        if why:
+            msg += "\n\n" + why
+        else:
+            msg += "\n\nThe pool has a token, so this is about the UID itself: check it is on the BD server."
+        bot.send_message(chat_id, msg)
+        return
+    todo = pool[:MAX_VISITS_PER_REQUEST]
+    done = {"ok": 0}
+    lock = threading.Lock()
+
+    def fire(t):
+        try:
+            time.sleep(random.uniform(0, 0.3))  # jitter, same as the like flow
+            if ff_bd_api.visit_profile(target, t["token"],
+                                       base=ff_bd_api._api_base(t)):
+                with lock:
+                    done["ok"] += 1
+        except Exception:
+            pass
+
+    from concurrent.futures import ThreadPoolExecutor
+    with ThreadPoolExecutor(max_workers=min(VISIT_WORKERS, len(todo))) as ex:
+        list(ex.map(fire, todo))
+    print(f"[visit] uid={target} attempted={len(todo)} ok={done['ok']}", flush=True)
+    if done["ok"] == 0:
+        bot.send_message(chat_id, f"⚠️ No visit landed on <code>{target}</code>.\n"
+                                  f"Tried {len(todo)} pool accounts, the server accepted none. "
+                                  "Try again in a bit.")
+    else:
+        bot.send_message(chat_id, f"✅ <b>{done['ok']} profile visits</b> sent to "
+                                  f"👤 <b>{s.get('name') or '-'}</b> (<code>{target}</code>)!\n"
+                                  f"👀 {len(todo)} pool accounts opened the profile.")
 
 
 def run_stats_flow(chat_id, target, user):
@@ -1195,6 +1272,26 @@ def cmd_banner(m):
         bot.edit_message_text(f"❌ Could not build banner: {str(e)[:80]}", m.chat.id, msg.message_id)
 
 
+@bot.message_handler(commands=["visit"])
+def cmd_visit(m):
+    ok, wait = _like_slot_free(m.from_user.id)
+    if not ok:
+        _spamsafe_reply(m, f"⏳ Like/visit system is busy / cooling down. *{wait} seconds*, then try again.")
+        return
+    parts = m.text.split()
+    if len(parts) > 1 and parts[1].isdigit():
+        target = int(parts[1])
+    else:
+        saved = get_saved_uid(m.from_user.id)
+        if saved:
+            target = int(saved)
+        else:
+            bot.reply_to(m, "⚠️ Usage: <code>/visit UID</code> — or save your UID first with /setuid.")
+            return
+    bot.reply_to(m, f"👀 {target} → sending profile visits...")
+    run_visit_flow(m.chat.id, target, m.from_user, skip_slot=True)
+
+
 # ============ NEW: STYLISH NAME GENERATOR (/namegen) ============
 _NAME_WORDS = ["Sabbir", "Rony", "Siam", "Tamim", "Rakib", "Nayeem", "Arif", "Shakib", "Rifat",
                "Jisan", "Sohan", "Mehedi", "Tanvir", "Imran", "Nabil", "Fahim", "Adnan", "Rasel",
@@ -1319,6 +1416,7 @@ def cmd_help(m):
         "<b>/profile</b> <code>UID</code> — ফুল প্রোফাইল (লেভেল, র্যাঙ্ক)\n"
         "<b>/card</b> <code>UID</code> — 🎴 শেয়ারযোগ্য স্ট্যাট কার্ড ছবি\n"
         "<b>/banner</b> <code>UID</code> — 🖼️ প্রোফাইল ব্যানার কার্ড ছবি\n"
+        "<b>/visit</b> <code>UID</code> — 👀 প্রোফাইল ভিজিট পাঠান\n"
         "<b>/rank</b> — 📊 লেভেল/EXP/লাইক দৈনিক ট্র্যাক\n"
         "<b>/topup</b> <code>UID</code> — 🔁 দিনভর লাইক টপ-আপ\n\n"
         "🏰 <b>গিল্ড</b>\n"
@@ -1810,6 +1908,8 @@ def cmd_plain_uid(m):
             run_stats_flow(m.chat.id, int(uid), m.from_user)
         elif action[0] == "profile":
             run_profile_flow(m.chat.id, int(uid), m.from_user)
+        elif action[0] == "visit":
+            run_visit_flow(m.chat.id, int(uid), m.from_user)
         elif action[0] == "setguild":
             rem = _load_json(REMINDERS_FILE)
             e = rem.get(str(user_id)) or {}
@@ -1872,6 +1972,15 @@ def cb_menu(c):
         else:
             PENDING[user_id] = ("profile", time.time())
             bot.send_message(c.message.chat.id, "👤 Whose profile? Send a UID")
+    elif act == "visit":
+        bot.answer_callback_query(c.id)
+        target = saved or LAST_UID.get(user_id)
+        if target and str(target).isdigit():
+            bot.send_message(c.message.chat.id, f"👀 {target} → sending profile visits...")
+            run_visit_flow(c.message.chat.id, int(target), c.from_user)
+        else:
+            PENDING[user_id] = ("visit", time.time())
+            bot.send_message(c.message.chat.id, "👀 Whose profile should get visits? Send a UID")
     elif act == "guild":
         bot.answer_callback_query(c.id)
         clan = get_saved_guild(user_id)
