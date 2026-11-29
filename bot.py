@@ -5,13 +5,14 @@ Setup: get a token from @BotFather, then:
   export BOT_TOKEN=123456:ABC...
   python3 bot.py
 """
-import os, json, time, threading, tempfile, random, re
+import os, io, json, time, threading, tempfile, random, re
 from pathlib import Path
 import telebot
 import httpx
 from telebot import types
 import ff_bd_api
 import ff_ext_api
+import banner_card
 
 # ── the token lives in .env next to the code, so each person's own bot stays
 #    on their own machine and nobody has to edit ~/.bashrc ──────────────────
@@ -1158,6 +1159,40 @@ def cmd_card(m):
         bot.edit_message_text(f"❌ Could not build card: {str(e)[:80]}", m.chat.id, msg.message_id)
 
 
+@bot.message_handler(commands=["banner"])
+def cmd_banner(m):
+    parts = m.text.split()
+    target = parts[1] if len(parts) > 1 and parts[1].isdigit() else get_saved_uid(m.from_user.id)
+    if not target or not str(target).isdigit():
+        bot.reply_to(m, "⚠️ Usage: <code>/banner UID</code> — or save your UID first with /setuid.")
+        return
+    msg = bot.reply_to(m, "🖼️ Building your banner card...")
+    try:
+        jwt = None
+        pool = ff_bd_api.get_pool()
+        if pool:
+            jwt = pool[0]["token"]
+        info = ff_bd_api.get_banner_info(int(target), jwt)
+        if not info or info.get("error"):
+            why = pool_problem_text()
+            extra = ("\n\n" + why) if why else ""
+            detail = f": {str(info.get('error'))[:60]}" if info and info.get("error") else ""
+            bot.edit_message_text(f"❌ Player not found{detail}{extra}",
+                                  m.chat.id, msg.message_id)
+            return
+        png = banner_card.make_banner(info)
+        bot.send_photo(m.chat.id, io.BytesIO(png),
+                       caption=f"🖼️ <b>{info.get('name') or '—'}</b>  ·  UID <code>{target}</code>\n"
+                               f"⭐ Lv {info.get('level') or '—'}  ❤️ {info.get('likes') or '—'} likes\n"
+                               "📤 Share your banner! @FFLikeDB_Bot")
+        try:
+            bot.delete_message(m.chat.id, msg.message_id)
+        except Exception:
+            pass
+    except Exception as e:
+        bot.edit_message_text(f"❌ Could not build banner: {str(e)[:80]}", m.chat.id, msg.message_id)
+
+
 # ============ NEW: STYLISH NAME GENERATOR (/namegen) ============
 _NAME_WORDS = ["Sabbir", "Rony", "Siam", "Tamim", "Rakib", "Nayeem", "Arif", "Shakib", "Rifat",
                "Jisan", "Sohan", "Mehedi", "Tanvir", "Imran", "Nabil", "Fahim", "Adnan", "Rasel",
@@ -1281,6 +1316,7 @@ def cmd_help(m):
         "<b>/stats</b> <code>UID</code> — প্লেয়ারের লাইক ও নাম\n"
         "<b>/profile</b> <code>UID</code> — ফুল প্রোফাইল (লেভেল, র্যাঙ্ক)\n"
         "<b>/card</b> <code>UID</code> — 🎴 শেয়ারযোগ্য স্ট্যাট কার্ড ছবি\n"
+        "<b>/banner</b> <code>UID</code> — 🖼️ প্রোফাইল ব্যানার কার্ড ছবি\n"
         "<b>/rank</b> — 📊 লেভেল/EXP/লাইক দৈনিক ট্র্যাক\n"
         "<b>/topup</b> <code>UID</code> — 🔁 দিনভর লাইক টপ-আপ\n\n"
         "🏰 <b>গিল্ড</b>\n"

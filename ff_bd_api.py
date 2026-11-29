@@ -1238,6 +1238,47 @@ def get_full_profile(account_id: int, jwt: str = None) -> dict:
     except Exception:
         return {}
 
+
+def get_banner_info(account_id: int, jwt: str = None) -> dict | None:
+    """Banner-card fields from the same authenticated GetPlayerPersonalShow
+    call get_stats() makes: name, level, exp, likes plus banner_id and
+    avatar_id (the equipped head-pic id). like_count_pb2's trimmed BasicInfo
+    schema has no banner/head-pic fields, so this walks the raw response.
+    BasicInfo field numbers per the full AccountPersonalShow schema:
+    nickname=3, level=6, exp=7, banner_id=11, head_pic=12, likes=21 —
+    the basic-info block is field 1 of the reply. Read-only."""
+    import uid_generator_pb2 as ugp
+    if not jwt:
+        pool = get_pool()
+        if not pool:
+            return None
+        jwt = pool[0]["token"]
+    m = ugp.uid_generator()
+    m.krishna_ = int(account_id)
+    m.teamXdarks = 1
+    payload = _enc(m.SerializeToString())
+    r = httpx.post(profile_url(), headers=_headers(jwt, "OB53"), data=payload,
+                   timeout=25, verify=False, **_pxkw())
+    if r.status_code != 200:
+        msg = r.content[:60].decode("utf-8", "replace").strip()
+        return {"error": msg or f"HTTP {r.status_code}"}
+    basic = None
+    for f, t, v in _walk_pb(r.content):
+        if f == 1 and t == "bytes":
+            basic = v
+            break
+    if basic is None:
+        return {"error": "parse failed"}
+    out = {}
+    for f, t, v in _walk_pb(basic):
+        if f == 3 and t == "bytes":
+            out["name"] = v.decode("utf-8", "replace")
+        elif t == "int" and f in (6, 7, 11, 12, 21):
+            out[f] = v
+    return {"uid": str(account_id), "name": out.get("name", ""),
+            "level": out.get(6), "exp": out.get(7), "likes": out.get(21),
+            "banner_id": out.get(11), "avatar_id": out.get(12)}
+
 # ── Guild (clan) join ────────────────────────────────────────────────
 # Verified against the UNFAIR glory bot: endpoint is /RequestJoinClan and the
 # body is an AES-CBC encrypted `MyMessage{field_1: clan_id}` (octet-stream),
