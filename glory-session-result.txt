@@ -1,3 +1,6 @@
 GLORY SESSION TEST RESULT
-stage: bundle
-error: bundle key/iv sizes wrong (key 16B, iv 16B)
+account_id: 19317392703
+gateway: 202.81.106.63:39699
+matchmaking_attempts: 3
+0300: no
+error: no_0300
