@@ -1,6 +1,3 @@
 GLORY SESSION TEST RESULT
-account_id: 19317392703
-gateway: 202.81.106.63:39699
-matchmaking_attempts: 3
-0300: no
-error: no_0300
+stage: bundle
+error: bundle 'enc_login_b64' is not valid base64
