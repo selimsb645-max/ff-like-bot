@@ -1,0 +1,3 @@
+GLORY SESSION TEST RESULT
+stage: bundle
+error: bundle key/iv sizes wrong (key 16B, iv 16B)
