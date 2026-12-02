@@ -1,0 +1,7 @@
+UDP TEST 2026-12-02T15:57:16.040258Z
+runner os=Linux 7.0.0-1020-azure
+sendto 8.8.8.8:53 -> REPLY 61B in 0.02s
+sendto 1.1.1.1:53 -> REPLY 61B in 0.01s
+connected 8.8.8.8:53 -> REPLY 61B in 0.01s
+connected 1.1.1.1:53 -> REPLY 61B in 0.01s
+VERDICT: UDP-RECEIVE-OK
