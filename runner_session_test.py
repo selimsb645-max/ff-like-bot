@@ -128,7 +128,11 @@ def load_bundle():
         iv = bytes.fromhex(str(b["iv_hex"]))
     except Exception:
         return None, "bundle 'key_hex'/'iv_hex' are not valid hex"
-    if len(key) != 32 or len(iv) != 16:
+    # The proven local flow passes the MajorLogin key/iv straight into
+    # AES-CBC (match_session.py: session_key=login["key"]) — for our
+    # recipe logins both are 16 bytes (AES-128). Accept any valid AES
+    # key size; the IV is one block.
+    if len(key) not in (16, 24, 32) or len(iv) != 16:
         return None, f"bundle key/iv sizes wrong (key {len(key)}B, iv {len(iv)}B)"
     try:
         b["_key"], b["_iv"] = key, iv
