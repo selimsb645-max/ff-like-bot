@@ -24,7 +24,7 @@ on:
 
 jobs:
   activate:
-    runs-on: macos-14
+    runs-on: macos-15
     timeout-minutes: 90
     steps:
       - name: Download genuine global-build splits (public archive mirror)
