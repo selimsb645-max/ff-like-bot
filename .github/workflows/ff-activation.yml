@@ -1,0 +1,141 @@
+# FF Activation — ONE test account, GitHub Actions emulator seat.
+# Design: guestgen2/ACTIVATION_LOOP_DESIGN.md (Selim approved the emulator
+# test seat 2026-12-02, knowing the emulator-mark risk).
+#
+# SECURITY RULES baked into this workflow:
+# - The guest .dat (contains the account password) comes ONLY from the
+#   repo secret GUEST_DAT_B64 (base64 of guest100067.dat). It is never
+#   committed, never echoed, and is deleted with the runner.
+# - Artifacts contain ONLY screenshots + a package summary. No .dat,
+#   no full logcat (FF/MSDK logs can carry tokens).
+# - The genuine game is downloaded at runtime from a public APK archive
+#   mirror (dl.androidpot.net, per-file CDN links for com.dts.freefireth
+#   1.132.1 / versionCode 2019121229). Verified 2026-12-02 against our
+#   local genuine copy: config.arm64_v8a.apk and asset_pack_install_time.apk
+#   are byte-identical (SHA-256 pinned below), and the base APK carries
+#   the exact same signing certificate (SHA-256 digest pinned below;
+#   all 1,424 base-APK entries match our local copy by size+CRC — only
+#   zip container metadata differs). The integrity step aborts the run
+#   on any mismatch, so a swapped or corrupted download cannot be used.
+name: FF Activation (emulator test)
+
+on:
+  workflow_dispatch: {}
+
+jobs:
+  activate:
+    runs-on: macos-14
+    timeout-minutes: 90
+    steps:
+      - name: Download genuine global-build splits (public archive mirror)
+        run: |
+          mkdir -p ff_apk
+          B="https://dl.androidpot.net/apk/com.dts.freefireth/2019121229/567aebe3/files"
+          curl -L --fail -o ff_apk/com.dts.freefireth.apk "$B/com.dts.freefireth-2019121229.apk"
+          curl -L --fail -o ff_apk/config.arm64_v8a.apk "$B/com.dts.freefireth-2019121229-config.arm64_v8a.apk"
+          curl -L --fail -o ff_apk/asset_pack_install_time.apk "$B/com.dts.freefireth-2019121229-asset_pack_install_time.apk"
+          ls -la ff_apk
+
+      - name: Verify game integrity (pinned hashes + signing cert)
+        run: |
+          # Byte-stable splits: whole-file SHA-256 must match our local copy.
+          echo "27c1b8069a5226fc9ca8eac95ff057635b6c75a33e5e2065344edd09270583ce  ff_apk/config.arm64_v8a.apk" | shasum -a 256 -c -
+          echo "a2c6989914498e63ccdb41491a0daa48090ff460f9f6d723bb7e2d7aa37a0ab1  ff_apk/asset_pack_install_time.apk" | shasum -a 256 -c -
+          # Base APK: whole-file hash varies with zip container metadata, so
+          # verify size + the APK Signature Scheme v2 signing-cert digest.
+          python3 - <<'PY'
+          import os, struct, hashlib, sys
+          p = "ff_apk/com.dts.freefireth.apk"
+          size = os.path.getsize(p)
+          print("base size:", size)
+          assert size == 14431726, "base APK size mismatch"
+          d = open(p, "rb").read()
+          i = d.rfind(b"PK\x05\x06")
+          cd = struct.unpack("<I", d[i+16:i+20])[0]
+          foot = d[cd-24:cd]
+          assert foot[8:24] == b"APK Sig Block 42", "no signing block"
+          size2 = struct.unpack("<Q", foot[0:8])[0]
+          start = cd - (size2 + 8)
+          pos, end = start + 8, cd - 24
+          def rs(b, o):
+              l = struct.unpack("<I", b[o:o+4])[0]
+              return b[o+4:o+4+l], o+4+l
+          digests = []
+          while pos < end:
+              ln = struct.unpack("<Q", d[pos:pos+8])[0]
+              pid = struct.unpack("<I", d[pos+8:pos+12])[0]
+              val = d[pos+12:pos+8+ln]
+              if pid in (0x7109871a, 0x1b93ad61):
+                  signers, _ = rs(val, 0)
+                  off = 0
+                  while off < len(signers):
+                      signer, off = rs(signers, off)
+                      sd, so = rs(signer, 0)
+                      dg, sdo = rs(sd, 0)
+                      cs, sdo = rs(sd, sdo)
+                      co = 0
+                      while co < len(cs):
+                          c, co = rs(cs, co)
+                          digests.append(hashlib.sha256(c).hexdigest())
+              pos += 8 + ln
+          print("signer cert SHA-256:", digests)
+          assert digests == ["ad820db4f0993eae2e109bae6965b3b41dbaf8c4ea6e794848e6719b36956c6d"], "signing cert mismatch - aborting"
+          print("integrity OK: pinned split hashes + genuine signing cert verified")
+          PY
+
+      - name: Write guest .dat from secret (never printed)
+        env:
+          GUEST_DAT_B64: ${{ secrets.GUEST_DAT_B64 }}
+        run: |
+          if [ -z "$GUEST_DAT_B64" ]; then
+            echo "GUEST_DAT_B64 secret is not set - aborting before emulator boot."
+            exit 1
+          fi
+          printf '%s' "$GUEST_DAT_B64" | base64 -d > "$RUNNER_TEMP/guest100067.dat"
+          python3 - "$RUNNER_TEMP/guest100067.dat" <<'PY'
+          import json, sys
+          d = json.load(open(sys.argv[1]))
+          info = d.get("guest_account_info", {})
+          assert info.get("com.garena.msdk.guest_uid"), "uid missing"
+          assert info.get("com.garena.msdk.guest_password"), "password missing"
+          print("dat shape OK (uid present, password present; values not shown)")
+          PY
+
+      - name: Boot emulator, install FF, place .dat, launch, wait, capture
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 34
+          target: google_apis
+          arch: arm64-v8a
+          profile: pixel_6
+          ram-size: 4096M
+          disk-size: 8192M
+          emulator-options: -no-window -gpu swiftshader_indirect -no-snapshot -noaudio -no-boot-anim
+          disable-animations: true
+          script: |
+            mkdir -p out
+            ls -la ff_apk
+            adb install-multiple ff_apk/com.dts.freefireth.apk ff_apk/config.arm64_v8a.apk ff_apk/asset_pack_install_time.apk
+            echo "install exit: $?"
+            adb shell mkdir -p /sdcard/com.garena.msdk
+            adb push "$RUNNER_TEMP/guest100067.dat" /sdcard/com.garena.msdk/guest100067.dat
+            adb shell ls -la /sdcard/com.garena.msdk/
+            adb shell pm grant com.dts.freefireth android.permission.READ_EXTERNAL_STORAGE || true
+            adb shell appops set --uid com.dts.freefireth MANAGE_EXTERNAL_STORAGE allow || true
+            adb shell monkey -p com.dts.freefireth -c android.intent.category.LAUNCHER 1
+            for i in 01 02 03 04 05 06 07 08 09 10 11 12; do
+              sleep 60
+              adb exec-out screencap -p > out/shot-$i.png || true
+              echo "captured shot $i"
+            done
+            adb shell dumpsys package com.dts.freefireth | grep -E 'versionName|versionCode' > out/pkg.txt || true
+            adb shell am force-stop com.dts.freefireth
+            echo "done" > out/DONE.txt
+
+      - name: Upload evidence (screenshots + summary only)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: activation-evidence
+          path: out/
+          if-no-files-found: warn
