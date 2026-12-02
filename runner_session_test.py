@@ -326,15 +326,26 @@ def main():
 
     log(f"  account_id={bundle['account_id']} region={bundle['region']} "
         f"version={bundle['remote_version']}")
-    servers = get_login_data(bundle)
-    if not servers:
-        write_result(["GLORY SESSION TEST RESULT",
-                      f"account_id: {bundle['account_id']}",
-                      "stage: gateway",
-                      "error: GetLoginData failed (no gateway address)"])
-        return 3
-    online_addr, whisper_addr = servers
-    log(f"  online={online_addr} whisper={whisper_addr}")
+    # Preferred: the gateway address resolved at bundle-build time by
+    # run_level.get_login_data — the proven call, on the very login
+    # session the bundle was built from. (The in-script GetLoginData
+    # replica returned a different gateway class whose auth went
+    # unanswered — 2026-12-03 local test, gateway 148.222.66.153.)
+    if bundle.get("online_addr"):
+        online_addr = str(bundle["online_addr"])
+        whisper_addr = str(bundle.get("whisper_addr") or "")
+        log(f"  online={online_addr} whisper={whisper_addr} "
+            "(from bundle, proven GetLoginData)")
+    else:
+        servers = get_login_data(bundle)
+        if not servers:
+            write_result(["GLORY SESSION TEST RESULT",
+                          f"account_id: {bundle['account_id']}",
+                          "stage: gateway",
+                          "error: GetLoginData failed (no gateway address)"])
+            return 3
+        online_addr, whisper_addr = servers
+        log(f"  online={online_addr} whisper={whisper_addr}")
 
     res, code = asyncio.run(run_session(bundle, online_addr))
     lines = ["GLORY SESSION TEST RESULT",
