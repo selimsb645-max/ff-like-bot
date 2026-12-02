@@ -1,0 +1,818 @@
+"""
+UDP match session + the UDP engine adapter for run_level.py.
+
+MatchSession implements the design doc's state machine:
+  HELLO -> AUTH 447 (token head) -> AUTH 448 (ids/device/token tail)
+  -> server confirmations (cmd 99/176/849 = joined; cmd 2001 = spawn)
+  -> presence: cmd 3 PING every ~3s with a counting-down tick, ACKing
+     server packets per the protocol's ordering rules, until the server
+     goes idle (match over), a stop is requested, or a max duration hits.
+
+UdpMatchEngine exposes the same interface as match_engine.MatchEngine
+(start / stop / on_progress / stats), so run_level.py's per-cycle EXP
+probe, stall-abort and run-cap guards work unchanged on top of it.
+
+FARM SAFETY (Selim's requirement, 2026-11-29 — first-class, not optional):
+  1. Per-account stable device identity: cmd 448's device_hash and
+     device_fingerprint are DERIVED from the account's own stable device
+     profile (run_level._stable_profile) — deterministic per account,
+     different for every account, never rotated, never shared. The mode
+     preset below deliberately carries NO device hash (the reference's
+     shared one is exactly what we must not reuse).
+  2. Human-like pacing: cycle delays are jittered (level_config "jitter")
+     and after every block of matches the engine takes an enforced,
+     jittered rest gap ("rest_block_matches" / "rest_gap_min_s" /
+     "rest_gap_max_s").
+  3+4. Daily EXP cap and first-touch warm-up live in run_level.py's farm
+     safety state (farm_safety.json) + the pure policy helpers below.
+  5. Version discipline: Auth448Params refuses non-1.132.x client
+     versions (see udp_proto.py); the defaults here are the global OB55
+     build's (client 1.132.1, version code 2019121229).
+"""
+
+import asyncio
+import hashlib
+import logging
+import random
+import secrets
+import time
+from dataclasses import dataclass, field
+from typing import Optional
+
+from . import udp_proto as up
+from .match_engine import MatchStats
+from .matchmaking import MatchAssignment, Matchmaker
+
+logger = logging.getLogger("levelbot.match_session")
+
+# Mode-73 (Clash Squad Ranked) capture preset for cmd 448 — protocol/mode
+# facts only. extra448 values from the 0300 override these per match.
+# NOTE: no device_hash / device_fingerprint here on purpose (safety rule 1).
+MODE_PRESET_73 = dict(mode_id=73, a0=0x22, a_p=1, a_last=4, head_last=1,
+                      pre=0, slot_byte=1)
+
+# Config-driven mode switch (level_config "mode"). cs_ranked is the
+# captured mode-73 preset above. lone_wolf is PLUMBING ONLY for now: we
+# hold no captured Lone Wolf MatchStart template and no captured LW
+# cmd-448 preset, so its preset is deliberately empty — every field must
+# come from the 0300 assignment's extra448 at runtime, and _auth_params
+# refuses to build cmd 448 when the 0300 did not carry a mode_id. See
+# matchstart_template_lone_wolf.MISSING.md for exactly what capture is
+# needed before this mode can run.
+MODE_PRESETS = {
+    "cs_ranked": MODE_PRESET_73,
+    "lone_wolf": {},
+    # Battle Royale (added 2026-12-02): mode_id 1, map_id 1 — the BR
+    # flow of the second implementation studied in
+    # JXE_METHOD_DIFF_2026-12-02.md. Its StartMatch template is the BR
+    # capture (matchmaking.TEMPLATE_FILES["br"]) and its live framing
+    # is "jxe" (the mask framing's cmd 448 has no BR capture behind it;
+    # _auth_params would fill its remaining fields from the documented
+    # defaults, and 0300-carried fields still override the preset).
+    "br": dict(mode_id=1),
+}
+
+DEFAULT_PING_INTERVAL_S = 3.0
+DEFAULT_IDLE_TIMEOUT_S = 300.0
+DEFAULT_HANDSHAKE_TIMEOUT_S = 10.0
+DEFAULT_JOINED_WAIT_S = 15.0
+DEFAULT_MAX_MATCH_S = 1800.0
+PING_TICK_BASE = 0xFFFFFFFF
+
+
+# ── farm safety policy (pure helpers; run_level.py enforces them) ────
+def warmup_cap(stages, sessions_done: int, cycles: int) -> int:
+    """First-touch warm-up: how many match cycles this session may run.
+
+    `stages` is the level_config "warmup_sessions" list, e.g. [0, 5, 15]:
+    the account's 1st engine session gets stage[0] (= 0: login + probe
+    only, NO match), the 2nd gets at most stage[1], the 3rd stage[2], and
+    every later session runs the full configured cycles. An empty stage
+    list disables warm-up."""
+    if not stages:
+        return cycles
+    if sessions_done < len(stages):
+        return min(cycles, int(stages[sessions_done]))
+    return cycles
+
+
+def daily_cap_for_level(level, cfg: dict) -> int:
+    """Researched server caps: 50,000 EXP/day below level 30, 100,000/day
+    at levels 30-59. Unknown level -> the stricter cap."""
+    if level is not None and level >= 30:
+        return int(cfg.get("daily_exp_cap_30plus", 100000))
+    return int(cfg.get("daily_exp_cap", 50000))
+
+
+def device_identity(uid, profile: dict):
+    """Derive the account's cmd-448 device identity from its stable device
+    profile: (device_hash 64-hex, fingerprint 40-hex-upper). Deterministic
+    — the same account presents the same identity in every session."""
+    if uid is None or str(uid).strip() in ("", "0", "None"):
+        # Without a real uid the seed would collapse to a constant and
+        # every such account would present the SAME identity — exactly
+        # the shared-fingerprint failure the safety rules forbid.
+        raise ValueError(
+            "device_identity requires the account's uid — refusing to "
+            "derive a device identity without one")
+    seed = f"{uid}|{profile.get('device_id', '')}|{profile.get('model', '')}"
+    device_hash = hashlib.sha256(seed.encode()).hexdigest()
+    fingerprint = hashlib.sha256(("fp|" + seed).encode()).hexdigest()[:40].upper()
+    return device_hash, fingerprint
+
+
+# ── ACK tracking (protocol ordering rules) ───────────────────────────
+class AckTracker:
+    """Server packets carry order ids; we ACK the highest CONTIGUOUS id
+    received (ack_next), re-ACK on duplicates, and never ACK cmd 2."""
+
+    def __init__(self):
+        self.recv_orders = set()
+        self.ack_next = 0
+        self.ack_sent = 0
+
+    def note_order(self, header: dict):
+        oid = header.get("orderId")
+        if oid is None or header.get("cmd") == up.CMD_ACK:
+            return False
+        dup = oid in self.recv_orders
+        self.recv_orders.add(oid)
+        while self.ack_next in self.recv_orders:
+            self.ack_next += 1
+        return dup
+
+    def ack_for(self, header: dict, dup: bool):
+        """Return the order id to ACK for this packet, or None."""
+        oid = header.get("orderId")
+        if oid is None or header.get("cmd") == up.CMD_ACK:
+            return None
+        if header.get("sendOption") == 2 or (header.get("flags", 0) & 1):
+            if self.ack_next > self.ack_sent or dup:
+                self.ack_sent = self.ack_next
+                return self.ack_next
+        return None
+
+
+def parse_server_pos(header: dict, pkt: bytes, key: bytes):
+    """cmd 2001 spawn: body[0]=0, body[1]=team (1..8), body[2]=slot
+    (1..32), then three zigzag-varint coordinates."""
+    if header.get("cmd") != up.CMD_SPAWN:
+        return None
+    body = up.packet_body(pkt, header, key)
+    if body is None or len(body) < 9:
+        return None
+    if body[0] != 0 or not 1 <= body[1] <= 8 or not 1 <= body[2] <= 32:
+        return None
+    try:
+        x, i = up.read_varint(body, 3)
+        y, i = up.read_varint(body, i)
+        z, i = up.read_varint(body, i)
+    except IndexError:
+        return None
+    return {"x": up.zz_decode(x), "y": up.zz_decode(y), "z": up.zz_decode(z),
+            "slot": body[2], "team": body[1]}
+
+
+@dataclass
+class SessionResult:
+    joined: bool = False
+    spawn: Optional[dict] = None
+    packets_received: int = 0
+    packets_sent: int = 0
+    duration_s: float = 0.0
+    end_reason: str = ""
+    cmd100_repeats: int = 0
+
+
+class _UdpProtocol(asyncio.DatagramProtocol):
+    def __init__(self, queue: asyncio.Queue):
+        self.queue = queue
+        self.transport = None
+        self.closed = False
+
+    def connection_made(self, transport):
+        self.transport = transport
+
+    def datagram_received(self, data, addr):
+        try:
+            self.queue.put_nowait(data)
+        except asyncio.QueueFull:
+            pass
+
+    def error_received(self, exc):
+        pass
+
+    def connection_lost(self, exc):
+        self.closed = True
+
+
+class MatchSession:
+    """One UDP match: handshake, then presence until the match ends."""
+
+    def __init__(self, assignment: MatchAssignment, *, account_id: int,
+                 auth_params: up.Auth448Params,
+                 ping_interval_s: float = DEFAULT_PING_INTERVAL_S,
+                 idle_timeout_s: float = DEFAULT_IDLE_TIMEOUT_S,
+                 handshake_timeout_s: float = DEFAULT_HANDSHAKE_TIMEOUT_S,
+                 joined_wait_s: float = DEFAULT_JOINED_WAIT_S,
+                 max_duration_s: float = DEFAULT_MAX_MATCH_S,
+                 stop_event: Optional[asyncio.Event] = None,
+                 endpoint_factory=None,
+                 log=print):
+        self.a = assignment
+        self.account_id = int(account_id)
+        self.params = auth_params
+        self.ping_interval_s = ping_interval_s
+        self.idle_timeout_s = idle_timeout_s
+        self.handshake_timeout_s = handshake_timeout_s
+        self.joined_wait_s = joined_wait_s
+        self.max_duration_s = max_duration_s
+        self.stop_event = stop_event or asyncio.Event()
+        # test hook: async callable (protocol_factory, (host, port)) ->
+        # (transport, protocol); None = real UDP via create_datagram_endpoint
+        self.endpoint_factory = endpoint_factory
+        self.log = log
+        self.key = assignment.key_bytes
+        self.mask = assignment.mask or up.DEFAULT_MASK
+        self.tracker = AckTracker()
+        self.result = SessionResult()
+        self._queue: asyncio.Queue = asyncio.Queue(maxsize=4000)
+        self._proto: Optional[_UdpProtocol] = None
+        self._transport = None
+        self._last_recv = 0.0
+        self._t0 = 0.0
+        self._joined = asyncio.Event()
+        self._n100 = 0
+
+    # ── packet handling ──────────────────────────────────────────────
+    def _send(self, pkt: bytes, label: str = ""):
+        if self._transport and not self._proto.closed:
+            self._transport.sendto(pkt)
+            self.result.packets_sent += 1
+            if label:
+                self.log(f"    -> {label} ({len(pkt)} B)")
+
+    def _handle(self, pkt: bytes):
+        """Process one received packet: header, ACK rules, join/spawn
+        detection. Returns the cmd or None for undecodable packets."""
+        h = up.decode_header(pkt, self.key, self.mask)
+        if not h:
+            return None
+        cmd = h["cmd"]
+        self._last_recv = time.time()
+        self.result.packets_received += 1
+        dup = self.tracker.note_order(h)
+        if cmd == up.CMD_HELLO:
+            self._send(up.pkt_ack(1, self.key, self.mask, "short"), "ACK HELLO")
+        else:
+            ack = self.tracker.ack_for(h, dup)
+            if ack is not None:
+                self._send(up.pkt_ack(ack, self.key, self.mask, "regular"))
+        if cmd == 100:
+            self._n100 += 1
+            self.result.cmd100_repeats = self._n100
+            if self._n100 == 3:
+                self.log("    [!] server repeated cmd 100 x3 — it is not "
+                         "accepting cmd 448 (check mode/slot/version/device)")
+        elif cmd in up.JOIN_CONFIRM_CMDS:
+            self._joined.set()
+        elif cmd == up.CMD_SPAWN:
+            sp = parse_server_pos(h, pkt, self.key)
+            if sp and self.result.spawn is None:
+                self.result.spawn = sp
+                self.log(f"    [spawn] team={sp['team']} slot={sp['slot']} "
+                         f"x={sp['x']} y={sp['y']} z={sp['z']}")
+        return cmd
+
+    async def _next_packet(self, timeout: float):
+        try:
+            return await asyncio.wait_for(self._queue.get(), timeout=timeout)
+        except asyncio.TimeoutError:
+            return None
+
+    async def _handshake_step(self, pkt, label, expect, name) -> bool:
+        self._send(pkt, label)
+        start = time.time()
+        while time.time() - start < self.handshake_timeout_s:
+            if self.stop_event.is_set():
+                return False
+            got = await self._next_packet(timeout=0.3)
+            if got is None:
+                continue
+            cmd = self._handle(got)
+            if cmd in expect:
+                return True
+        self.log(f"    [!] {name}: no reply within {self.handshake_timeout_s}s")
+        return False
+
+    # ── main entry ───────────────────────────────────────────────────
+    async def run(self) -> SessionResult:
+        self._t0 = time.time()
+        self._last_recv = self._t0
+        loop = asyncio.get_running_loop()
+        try:
+            if self.endpoint_factory is not None:
+                self._transport, self._proto = await self.endpoint_factory(
+                    lambda: _UdpProtocol(self._queue),
+                    (self.a.host, self.a.port))
+            else:
+                self._transport, self._proto = await loop.create_datagram_endpoint(
+                    lambda: _UdpProtocol(self._queue),
+                    remote_addr=(self.a.host, self.a.port))
+        except Exception as e:
+            self.result.end_reason = f"udp_connect_failed:{e}"[:80]
+            return self.result
+
+        try:
+            suffix = str(10000 + secrets.randbelow(90000))
+            hello = up.pkt_hello(str(self.account_id), suffix, self.key, self.mask)
+            if not await self._handshake_step(hello, f"HELLO suffix={suffix}",
+                                              {1, 2, 11}, "HELLO"):
+                self.result.end_reason = "handshake_failed:hello"
+                return self.result
+            a447 = up.pkt_auth447(self.a.token, self.key, self.mask, order_id=0)
+            if not await self._handshake_step(a447, "AUTH#1 (447)", {2}, "447"):
+                self.result.end_reason = "handshake_failed:447"
+                return self.result
+            a448 = up.pkt_auth448(self.a.token, self.key, self.mask,
+                                  self.account_id, self.a.match_id, self.params,
+                                  order_id=1)
+            if not await self._handshake_step(a448, "AUTH#2 (448)",
+                                              {2, 99, 100, 176, 849, 2001}, "448"):
+                # the reference tolerates a silent 448 reply and keeps the
+                # connection — join confirmation may still arrive.
+                self.log("    [!] AUTH#2 no reply — continuing anyway")
+
+            # join confirmation window (packets keep being handled)
+            join_deadline = time.time() + self.joined_wait_s
+            while not self._joined.is_set() and time.time() < join_deadline:
+                if self.stop_event.is_set():
+                    break
+                got = await self._next_packet(timeout=0.3)
+                if got is not None:
+                    self._handle(got)
+            self.result.joined = self._joined.is_set()
+            if self.result.joined:
+                self.log("    [joined] server is sending match data ✅")
+            else:
+                self.log("    [!] no cmd 99/176/849 after 448 — keeping "
+                         "the connection anyway")
+
+            await self._presence_loop()
+        finally:
+            self.result.duration_s = time.time() - self._t0
+            try:
+                if self._transport:
+                    self._transport.close()
+            except Exception:
+                pass
+        return self.result
+
+    async def _presence_loop(self):
+        """PING every ping_interval_s (tick counts down from 0xFFFFFFFF)
+        while consuming server packets, until stop / idle / max duration."""
+        ping_t0 = time.time()
+        next_ping = ping_t0
+        while True:
+            now = time.time()
+            if self.stop_event.is_set():
+                self.result.end_reason = "stop"
+                return
+            if now - self._last_recv > self.idle_timeout_s:
+                self.result.end_reason = "idle_timeout"
+                return
+            if now - self._t0 > self.max_duration_s:
+                self.result.end_reason = "max_duration"
+                return
+            if self._proto and self._proto.closed:
+                self.result.end_reason = "transport_closed"
+                return
+            if now >= next_ping:
+                el_ms = int((now - ping_t0) * 1000)
+                tick = (PING_TICK_BASE - 2 * el_ms) & 0xFFFFFFFF
+                self._send(up.pkt_ping(tick, self.key, self.mask))
+                next_ping = now + self.ping_interval_s
+            got = await self._next_packet(timeout=0.25)
+            if got is not None:
+                self._handle(got)
+
+
+class JxeMatchSession:
+    """One UDP match in the JXE framing (udp_proto's jx_* codec) — the
+    second wire format, from JXE_METHOD_DIFF_2026-12-02.md.
+
+    Flow (the reference's, which runs daily): HELLO -> 0.3s -> cmd 447
+    -> 0.2s -> cmd 448, with NO reply gating between steps (the server
+    does not ACK the startup packets in this framing — waiting for ACKs
+    is the mask-framing session's model, and applying it here would
+    stall the handshake). Then presence: keepalive cmd-1 ping every
+    ~3s and anti-AFK cmd-104 fire every 2–4s, until the server ends the
+    match (cmd 103 MATCH_END / 107 DEAD), the server goes idle, a stop
+    is requested, or the max duration hits.
+
+    End-of-match cmd detection: if the datagram parses as a JXE frame
+    (outer key + crc valid), its INNER cmd decides; otherwise the raw
+    little-endian cmd at bytes 2:4 decides — the reference reads it raw,
+    and the parse-first rule keeps a framed packet whose body length
+    happens to be 103/107 from faking a match end."""
+
+    def __init__(self, assignment: MatchAssignment, *, account_id: int,
+                 startup: up.JxAuth448Params,
+                 ping_interval_s: float = 3.0,
+                 fire_interval_s=(2.0, 4.0),
+                 idle_timeout_s: float = 30.0,
+                 max_duration_s: float = 1500.0,
+                 hello_gap_s: float = 0.3,
+                 auth_gap_s: float = 0.2,
+                 stop_event: Optional[asyncio.Event] = None,
+                 endpoint_factory=None,
+                 log=print):
+        self.a = assignment
+        self.account_id = int(account_id)
+        self.startup = startup
+        self.ping_interval_s = ping_interval_s
+        self.fire_interval_s = fire_interval_s
+        self.idle_timeout_s = idle_timeout_s
+        self.max_duration_s = max_duration_s
+        self.hello_gap_s = hello_gap_s
+        self.auth_gap_s = auth_gap_s
+        self.stop_event = stop_event or asyncio.Event()
+        self.endpoint_factory = endpoint_factory
+        self.log = log
+        self.key = assignment.key_bytes
+        self.result = SessionResult()
+        self._queue: asyncio.Queue = asyncio.Queue(maxsize=4000)
+        self._proto: Optional[_UdpProtocol] = None
+        self._transport = None
+        self._last_recv = 0.0
+        self._t0 = 0.0
+
+    def _send(self, pkt: bytes, label: str = ""):
+        if self._transport and not self._proto.closed:
+            self._transport.sendto(pkt)
+            self.result.packets_sent += 1
+            if label:
+                self.log(f"    -> {label} ({len(pkt)} B)")
+
+    @staticmethod
+    def _end_cmd(pkt: bytes, key: bytes) -> Optional[int]:
+        """The cmd that ends the match in this datagram, or None."""
+        parsed = up.jx_parse_frame(pkt, key)
+        if parsed is not None and parsed["crc_ok"]:
+            cmd = parsed["cmd"]
+        elif len(pkt) >= 4:
+            cmd = pkt[2] | (pkt[3] << 8)
+        else:
+            return None
+        return cmd if cmd in (up.CMD_MATCH_END, up.CMD_DEAD) else None
+
+    def _handle(self, pkt: bytes) -> bool:
+        """Process one received datagram. Returns True on match end."""
+        self._last_recv = time.time()
+        self.result.packets_received += 1
+        if not self.result.joined:
+            self.result.joined = True
+            self.log("    [joined] server is talking to us ✅")
+        return self._end_cmd(pkt, self.key) is not None
+
+    async def _next_packet(self, timeout: float):
+        try:
+            return await asyncio.wait_for(self._queue.get(), timeout=timeout)
+        except asyncio.TimeoutError:
+            return None
+
+    async def run(self) -> SessionResult:
+        self._t0 = time.time()
+        self._last_recv = self._t0
+        loop = asyncio.get_running_loop()
+        try:
+            if self.endpoint_factory is not None:
+                self._transport, self._proto = await self.endpoint_factory(
+                    lambda: _UdpProtocol(self._queue),
+                    (self.a.host, self.a.port))
+            else:
+                self._transport, self._proto = await loop.create_datagram_endpoint(
+                    lambda: _UdpProtocol(self._queue),
+                    remote_addr=(self.a.host, self.a.port))
+        except Exception as e:
+            self.result.end_reason = f"udp_connect_failed:{e}"[:80]
+            return self.result
+
+        try:
+            # startup sequence — sent back-to-back, no reply gating
+            self._send(up.jx_pkt_hello(self.account_id, self.key), "HELLO (jx)")
+            await self._drain_for(self.hello_gap_s)
+            self._send(up.jx_pkt_auth447(self.a.token, self.key), "AUTH#1 447 (jx)")
+            await self._drain_for(self.auth_gap_s)
+            self._send(up.jx_pkt_auth448(self.a.token, self.key,
+                                         self.account_id, self.startup),
+                       "AUTH#2 448 (jx)")
+            await self._presence_loop()
+        finally:
+            self.result.duration_s = time.time() - self._t0
+            try:
+                if self._transport:
+                    self._transport.close()
+            except Exception:
+                pass
+        return self.result
+
+    async def _drain_for(self, seconds: float):
+        """Consume server packets during a startup gap (they count as
+        activity / join evidence, exactly as in the main loop)."""
+        end = time.time() + seconds
+        while time.time() < end:
+            if self.stop_event.is_set():
+                return
+            got = await self._next_packet(timeout=min(0.05, end - time.time()))
+            if got is not None:
+                self._handle(got)
+
+    async def _presence_loop(self):
+        next_ping = time.time()
+        next_fire = time.time() + random.uniform(*self.fire_interval_s)
+        while True:
+            now = time.time()
+            if self.stop_event.is_set():
+                self.result.end_reason = "stop"
+                return
+            if now - self._last_recv > self.idle_timeout_s:
+                self.result.end_reason = "idle_timeout"
+                return
+            if now - self._t0 > self.max_duration_s:
+                self.result.end_reason = "max_duration"
+                return
+            if self._proto and self._proto.closed:
+                self.result.end_reason = "transport_closed"
+                return
+            if now >= next_ping:
+                self._send(up.jx_pkt_ping(self.key))
+                next_ping = now + self.ping_interval_s
+            if now >= next_fire:
+                self._send(up.jx_pkt_fire(self.key))
+                next_fire = now + random.uniform(*self.fire_interval_s)
+            got = await self._next_packet(timeout=0.1)
+            if got is not None and self._handle(got):
+                self.result.end_reason = "match_end"
+                return
+
+
+def _is_placeholder_host(h) -> bool:
+    if not h or h in ("localhost", "0.0.0.0", "::1", ""):
+        return True
+    for pref in ("127.", "10.", "192.168.", "169.254."):
+        if h.startswith(pref):
+            return True
+    if h.startswith("172."):
+        try:
+            if 16 <= int(h.split(".")[1]) <= 31:
+                return True
+        except Exception:
+            pass
+    return False
+
+
+class UdpMatchEngine:
+    """MatchEngine-shaped adapter: per cycle, matchmake (TCP) -> 0300 ->
+    UDP session -> progress callback (run_level's EXP probe)."""
+
+    def __init__(self, login: dict, online_addr: str, cfg: dict,
+                 profile: dict, region: str = "BD", log=print):
+        self.login = login
+        self.online_addr = online_addr
+        self.cfg = cfg or {}
+        self.profile = profile or {}
+        self.region = region
+        self.log = log
+        self.stats = MatchStats()
+        self._stop_requested = False
+        self._stop_event: Optional[asyncio.Event] = None
+        self._on_progress = None
+        self._start_time = 0.0
+        self.jitter = bool(self.cfg.get("jitter", True))
+        # match mode (level_config "mode"): cs_ranked | lone_wolf | br
+        mode = str(self.cfg.get("mode", "cs_ranked")).lower()
+        if mode not in MODE_PRESETS:
+            self.log(f"  ⚠️ unknown mode {mode!r} in config — "
+                     "falling back to cs_ranked")
+            logger.warning(f"unknown farm mode {mode!r} — using cs_ranked")
+            mode = "cs_ranked"
+        self.mode = mode
+        # UDP wire framing (level_config "udp_framing"): "rishu" = the
+        # mask/XOR framing of udp_proto.build_pkt (Phase A default);
+        # "jxe" = the 0x5A/TEA-CBC framing of udp_proto's jx_* codec
+        # (JXE_METHOD_DIFF_2026-12-02.md). Unknown values fall back to
+        # "rishu" with a warning — never a silent behaviour change.
+        framing = str(self.cfg.get("udp_framing", "rishu")).lower()
+        if framing not in ("rishu", "jxe"):
+            self.log(f"  ⚠️ unknown udp_framing {framing!r} in config — "
+                     "falling back to rishu")
+            logger.warning(f"unknown udp_framing {framing!r} — using rishu")
+            framing = "rishu"
+        self.framing = framing
+        self.last_session_result: Optional[SessionResult] = None
+        # per-account stable device identity (safety rule 1)
+        self._device_hash, self._fingerprint = device_identity(
+            login.get("uid") or login.get("account_id"), self.profile)
+
+    # ── MatchEngine interface ────────────────────────────────────────
+    def on_progress(self, callback):
+        self._on_progress = callback
+
+    def stop(self):
+        self._stop_requested = True
+        if self._stop_event is not None:
+            self._stop_event.set()
+
+    async def start(self, team_code: str = "0", max_cycles: int = 1000) -> MatchStats:
+        self._stop_requested = False
+        self._stop_event = asyncio.Event()
+        self._start_time = time.time()
+        self.stats.current_state = "starting"
+        self.log(f"  🚀 UDP level engine started — gateway {self.online_addr}, "
+                 f"max_cycles={max_cycles}")
+        rest_block = int(self.cfg.get("rest_block_matches", 4))
+        since_rest = 0
+        while not self._stop_requested and self.stats.cycles_completed < max_cycles:
+            try:
+                played = await self._run_cycle()
+            except Exception as e:
+                logger.error(f"UDP cycle error: {e}")
+                self.stats.last_error = str(e)[:120]
+                self.log(f"  ❌ UDP cycle error: {e}")
+                played = False
+                self.stats.cycles_completed += 1
+                self._emit_progress()
+                await asyncio.sleep(3)
+                continue
+            self.stats.cycles_completed += 1
+            self.stats.uptime_seconds = time.time() - self._start_time
+            self._emit_progress()
+            if self._stop_requested or self.stats.cycles_completed >= max_cycles:
+                break
+            if played:
+                since_rest += 1
+                if rest_block and since_rest >= rest_block:
+                    since_rest = 0
+                    await self._rest_gap()
+                    continue
+            await self._cycle_delay()
+        self.stats.current_state = "stopped"
+        self.stats.uptime_seconds = time.time() - self._start_time
+        return self.stats
+
+    # ── one cycle ────────────────────────────────────────────────────
+    async def _run_cycle(self) -> bool:
+        cycle_num = self.stats.cycles_completed + 1
+        self.stats.current_state = "matchmaking"
+        self.log(f"\n  🔄 UDP cycle #{cycle_num}: matchmaking…")
+        mm = Matchmaker(
+            self.online_addr,
+            session_key=self.login["key"], session_iv=self.login["iv"],
+            jwt=self.login["jwt"], account_id=self.login["account_id"],
+            kts=self.login["ts"], region=self.region, mode=self.mode,
+            send_len_bytes=int(self.cfg.get("udp_send_len_bytes", 4)),
+            wait_0300_s=float(self.cfg.get("udp_wait_0300_s", 90.0)),
+            client_version=str(self.cfg.get("udp_client_version", "1.132.1")),
+            # the header mask is a mask-framing concept; a jxe-framing
+            # assignment without one is still a real assignment
+            require_mask=(self.framing != "jxe"))
+        assignment = await mm.matchmake()
+        if assignment is None:
+            self.stats.last_error = "no_0300"
+            self.log("  ⏭️  no 0300 assignment — cycle aborted")
+            return False
+        if _is_placeholder_host(assignment.host) or not assignment.port:
+            self.stats.last_error = "bad_match_server"
+            self.log(f"  ⏭️  0300 gave unusable server {assignment.server!r}")
+            return False
+        self.stats.matches_started += 1
+        self.stats.current_state = "in_match"
+        self.log(f"  🎮 match {assignment.match_id} on {assignment.server} — joining via UDP")
+        if self.framing == "jxe":
+            try:
+                startup = self._jx_startup_params(assignment)
+            except ValueError as e:
+                self.stats.last_error = "mode_params"
+                self.log(f"  ⏭️  cannot build cmd 448 for mode {self.mode}: {e}")
+                return False
+            session = JxeMatchSession(
+                assignment,
+                account_id=self.login["account_id"],
+                startup=startup,
+                ping_interval_s=float(self.cfg.get("udp_ping_interval_s", DEFAULT_PING_INTERVAL_S)),
+                idle_timeout_s=float(self.cfg.get("udp_jxe_idle_timeout_s", 30.0)),
+                max_duration_s=float(self.cfg.get("udp_jxe_max_match_s", 1500.0)),
+                stop_event=self._stop_event,
+                log=self.log)
+        else:
+            try:
+                auth_params = self._auth_params(assignment)
+            except ValueError as e:
+                self.stats.last_error = "mode_params"
+                self.log(f"  ⏭️  cannot build cmd 448 for mode {self.mode}: {e}")
+                return False
+            session = MatchSession(
+                assignment,
+                account_id=self.login["account_id"],
+                auth_params=auth_params,
+                ping_interval_s=float(self.cfg.get("udp_ping_interval_s", DEFAULT_PING_INTERVAL_S)),
+                idle_timeout_s=float(self.cfg.get("udp_idle_timeout_s", DEFAULT_IDLE_TIMEOUT_S)),
+                handshake_timeout_s=float(self.cfg.get("udp_handshake_timeout_s", DEFAULT_HANDSHAKE_TIMEOUT_S)),
+                max_duration_s=float(self.cfg.get("udp_max_match_s", DEFAULT_MAX_MATCH_S)),
+                stop_event=self._stop_event,
+                log=self.log)
+        res = await session.run()
+        self.last_session_result = res
+        self.log(f"  🏁 match ended: joined={res.joined} reason={res.end_reason} "
+                 f"dur={res.duration_s:.0f}s rx={res.packets_received}")
+        # A cycle only counts as a played match (rest-gap pacing, fleet
+        # match counts) when the server actually took us into the match:
+        # a join confirmation, or a substantial flow of match packets.
+        # A session that never got in is a failed attempt, not a match.
+        return bool(res.joined or res.packets_received >= 10)
+
+    def _merged_mode_fields(self, assignment: MatchAssignment) -> dict:
+        """Mode preset fields with 0300-carried overrides applied —
+        shared by both framings' cmd-448 builders."""
+        merged = dict(MODE_PRESETS[self.mode])
+        # 0300-carried fields override the preset — except hot_update_url,
+        # which the reference client also does not take from the 0300.
+        for k in ("a0", "mode_id", "slot_byte", "room_x"):
+            if k in assignment.extra448:
+                merged[k] = assignment.extra448[k]
+        if self.cfg.get("udp_mode_id") is not None:
+            merged["mode_id"] = int(self.cfg["udp_mode_id"])
+        return merged
+
+    def _resolve_mode_id(self, assignment: MatchAssignment) -> int:
+        merged = self._merged_mode_fields(assignment)
+        if merged.get("mode_id") is None:
+            raise ValueError(
+                f"mode {self.mode!r} has no captured cmd-448 preset and "
+                "the 0300 assignment carried no mode_id (extra448 field "
+                "7) — refusing to guess one")
+        return int(merged["mode_id"])
+
+    def _jx_startup_params(self, assignment: MatchAssignment) -> up.JxAuth448Params:
+        """cmd-448 inputs for the JXE framing. mode_id resolves exactly
+        as the mask framing's (preset -> 0300 -> config). block_val's
+        0300 source field is unidentified (diff doc), so it comes from
+        extra448["block"] when a future parser supplies it, else the
+        match id — the value the mask framing repeats in the same slot
+        region. access_token is optional in this packet and is taken
+        from the login dict when the login stack provides one."""
+        return up.JxAuth448Params(
+            block_val=int(assignment.extra448.get("block", assignment.match_id)),
+            mode_id=self._resolve_mode_id(assignment),
+            map_id=int(self.cfg.get("udp_map_id", 1)),
+            region=self.region,
+            client_version=str(self.cfg.get("udp_client_version", "1.132.1")),
+            device_id=str(self.cfg.get("udp_device_id", "2019121229")),
+            server_ip=assignment.host,
+            access_token=str(self.login.get("access_token") or ""))
+
+    def _auth_params(self, assignment: MatchAssignment) -> up.Auth448Params:
+        merged = self._merged_mode_fields(assignment)
+        if merged.get("mode_id") is None:
+            raise ValueError(
+                f"mode {self.mode!r} has no captured cmd-448 preset and "
+                "the 0300 assignment carried no mode_id (extra448 field "
+                "7) — refusing to guess one")
+        return up.Auth448Params(
+            mode_id=int(merged["mode_id"]), a0=int(merged.get("a0", 0x1A)),
+            a_p=int(merged.get("a_p", 2)), room_x=int(merged.get("room_x", 3)),
+            a_last=merged.get("a_last"), pre=int(merged.get("pre", 0x09)),
+            head_last=int(merged.get("head_last", 0)),
+            slot_byte=int(merged.get("slot_byte", 0x05)),
+            client_version=str(self.cfg.get("udp_client_version", "1.132.1")),
+            device_id=str(self.cfg.get("udp_device_id", "2019121229")),
+            device_hash=self._device_hash,
+            device_fingerprint=self._fingerprint,
+            client_ip=str(self.profile.get("ip") or "127.0.0.1"),
+            hot_update_url=str(self.cfg.get("udp_hot_update_url", "")))
+
+    # ── pacing (safety rule 2: jitter + enforced rest gaps) ──────────
+    def _emit_progress(self):
+        if self._on_progress:
+            self._on_progress(self.stats)
+
+    async def _sleep_interruptible(self, seconds: float):
+        waited = 0.0
+        while waited < seconds and not self._stop_requested:
+            step = min(1.0, seconds - waited)
+            await asyncio.sleep(step)
+            waited += step
+
+    async def _cycle_delay(self):
+        base = float(self.cfg.get("cycle_delay", 2.0))
+        delay = random.uniform(base, base * 3) if self.jitter else base
+        await self._sleep_interruptible(delay)
+
+    async def _rest_gap(self):
+        lo = float(self.cfg.get("rest_gap_min_s", 45))
+        hi = float(self.cfg.get("rest_gap_max_s", 150))
+        gap = random.uniform(lo, hi) if self.jitter else lo
+        self.stats.current_state = "resting"
+        self.log(f"  😴 rest gap {gap:.0f}s (human pacing)")
+        await self._sleep_interruptible(gap)
