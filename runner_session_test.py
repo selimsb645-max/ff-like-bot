@@ -121,8 +121,13 @@ def load_bundle():
 
     if not _req_str("jwt"):
         return None, "bundle missing 'jwt'"
-    if not _req_str("server_url"):
-        return None, "bundle missing 'server_url'"
+    # server_url / enc_login_b64 / ua are only needed by the GetLoginData
+    # fallback (no online_addr in the bundle). With online_addr present
+    # they are optional — keeping them out of the secret also keeps the
+    # pasted value short (a 3 KB paste through the web UI corrupted the
+    # base64 once, run #3 on 2026-12-03).
+    if not _req_str("online_addr") and not _req_str("server_url"):
+        return None, "bundle missing 'server_url' (no online_addr either)"
     try:
         key = bytes.fromhex(str(b["key_hex"]))
         iv = bytes.fromhex(str(b["iv_hex"]))
@@ -139,19 +144,20 @@ def load_bundle():
         b["account_id"] = int(b["account_id"])
     except Exception:
         return None, "bundle missing/invalid 'account_id'"
-    if not _req_str("enc_login_b64"):
-        return None, ("bundle missing 'enc_login_b64' — the GetLoginData "
-                      "gateway step replays the exact MajorLogin payload "
-                      "bytes; the local side must include them (base64 of "
-                      "the login dict's _enc_login)")
-    if not _req_str("ua"):
-        return None, ("bundle missing 'ua' — GetLoginData's proven headers "
-                      "carry the account profile's own MSDK user-agent; "
-                      "the local side must include it (login dict's _ua)")
-    try:
-        b["_enc_login"] = base64.b64decode(str(b["enc_login_b64"]))
-    except Exception:
-        return None, "bundle 'enc_login_b64' is not valid base64"
+    if not _req_str("online_addr"):
+        if not _req_str("enc_login_b64"):
+            return None, ("bundle missing 'enc_login_b64' — the GetLoginData "
+                          "gateway step replays the exact MajorLogin payload "
+                          "bytes; the local side must include them (base64 of "
+                          "the login dict's _enc_login)")
+        if not _req_str("ua"):
+            return None, ("bundle missing 'ua' — GetLoginData's proven headers "
+                          "carry the account profile's own MSDK user-agent; "
+                          "the local side must include it (login dict's _ua)")
+        try:
+            b["_enc_login"] = base64.b64decode(str(b["enc_login_b64"]))
+        except Exception:
+            return None, "bundle 'enc_login_b64' is not valid base64"
     b.setdefault("region", "BD")
     b.setdefault("remote_version", "")
     b.setdefault("access_token", "")
