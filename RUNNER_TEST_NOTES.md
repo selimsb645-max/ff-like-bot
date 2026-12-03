@@ -186,3 +186,6 @@ bundle with a 559-char jwt exits 2 at the gate with no connect
 attempted; a valid dummy bundle passes the gate and proceeds as
 before; offline suites (test_team 61, test_br_glory 48, test_udp_core,
 test_hardening) all green.
+- Stagger default raised 25s -> 100s (GLORY_STAGGER_S override kept):
+  live evidence says the gateway accepts only ~one auth per 60-90s per
+  source IP, so at 25s spacing only the first member got in.

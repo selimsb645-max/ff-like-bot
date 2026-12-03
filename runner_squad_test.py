@@ -19,7 +19,7 @@ FLOW (mirrors levelbot/clean_shot2.py, the staggered local shot)
      region, remote_version, kts, online_addr; uid optional). NO
      passwords, NO guestgen2 import: logins stay local, only the
      post-login leg runs here.
-  2. staggered presence connects — 25 s apart (env GLORY_STAGGER_S),
+  2. staggered presence connects — 100 s apart (env GLORY_STAGGER_S),
      ONE auth attempt each (auth_retries=1), 8 s ack timeout, held
      open. Exactly one auth per account: no retries, no test burns.
   3. SquadCoordinator over the 4 login dicts (the connected sessions
@@ -65,7 +65,7 @@ from levelbot.team_session import PresenceSession
 
 RESULT_PATH = ROOT / "glory-squad-result.txt"
 
-STAGGER_S = float(os.environ.get("GLORY_STAGGER_S", "25"))
+STAGGER_S = float(os.environ.get("GLORY_STAGGER_S", "100"))
 MAX_MATCH_S = float(os.environ.get("GLORY_MAX_MATCH_S", "600"))
 
 
