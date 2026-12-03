@@ -347,6 +347,12 @@ class MatchAssignment:
     udp_key: str = ""         # 32 hex chars = 16 bytes
     mask: str = ""            # header layout permutation of "01234"
     extra448: dict = field(default_factory=dict)
+    # Live gateway connection (GatewayHandle), attached by
+    # Matchmaker.matchmake() on success — the gateway connection stays
+    # open for the whole UDP session (see GatewayHandle). The caller
+    # owns it and must close it when the session ends. None for
+    # assignments built any other way (parsers, tests).
+    gateway: object = field(default=None, repr=False, compare=False)
 
     @property
     def host(self) -> str:
@@ -720,11 +726,96 @@ async def _open_gateway(host: str, port: int, proxy_url: str = ""):
     return await asyncio.open_connection(host, port)
 
 
+class GatewayHandle:
+    """A live gateway TCP connection, kept open for the duration of one
+    UDP match session (UDP_RX_RESEARCH_2026-12-03 finding #1).
+
+    Matchmaker.matchmake() attaches one of these to the returned
+    MatchAssignment (`assignment.gateway`) instead of closing the
+    connection the moment the 0300 arrives: the reference flow keeps
+    the gateway connection open — and keeps reading it — for the whole
+    match, and the leading hypothesis for our rx=0 is that the gateway
+    tears the assignment down when the TCP session drops.
+
+    The handle owns the connection: the heartbeat task keeps running
+    while it is open, and a background drain task keeps reading gateway
+    frames (logging their opcodes) so the receive buffer never stalls.
+    The CALLER owns closing: `await handle.close()` once the UDP
+    session ends. close() is idempotent."""
+
+    def __init__(self, reader: asyncio.StreamReader,
+                 writer: asyncio.StreamWriter, frames: FrameReader,
+                 stop_hb: asyncio.Event, heartbeat_task: "asyncio.Task"):
+        self.reader = reader
+        self.writer = writer
+        self.frames = frames
+        self._stop_hb = stop_hb
+        self._heartbeat_task = heartbeat_task
+        self._drain_task: Optional[asyncio.Task] = None
+        self._closed = False
+
+    @property
+    def closed(self) -> bool:
+        return self._closed or self.writer.is_closing()
+
+    def start_drain(self):
+        """Begin draining gateway frames in the background (matchmake()
+        calls this right after the 0300 has been consumed)."""
+        if self._drain_task is None and not self._closed:
+            self._drain_task = asyncio.create_task(self._drain_loop())
+
+    async def _drain_loop(self):
+        while not self._closed:
+            try:
+                frame = await self.frames.next_frame(timeout=2)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                break
+            if frame is None:
+                if self.writer.is_closing() or self.reader.at_eof():
+                    break
+                continue
+            opcode, payload = frame
+            logger.info(f"gateway frame during session: "
+                        f"op={opcode.hex()} len={len(payload)}")
+
+    async def close(self):
+        if self._closed:
+            return
+        self._closed = True
+        self._stop_hb.set()
+        if self._drain_task is not None:
+            self._drain_task.cancel()
+            try:
+                await self._drain_task
+            except BaseException:
+                pass
+            self._drain_task = None
+        try:
+            await asyncio.wait_for(self._heartbeat_task, timeout=2.0)
+        except (asyncio.TimeoutError, asyncio.CancelledError):
+            self._heartbeat_task.cancel()
+        except Exception:
+            pass
+        try:
+            self.writer.close()
+            await self.writer.wait_closed()
+        except Exception:
+            pass
+
+
 class Matchmaker:
     """One matchmaking attempt: connect -> auth -> MatchStart -> 0300.
 
     session_key/session_iv are the MajorLogin session AES key/IV (fields
     22/23 of the login reply); jwt/account_id/kts come from the same login.
+
+    On success the returned assignment carries the LIVE gateway
+    connection as `assignment.gateway` (a GatewayHandle): the
+    connection is NOT closed here — the caller owns it and must
+    `await assignment.gateway.close()` when its UDP session ends. On
+    failure (None) everything is closed before returning, as before.
     """
 
     def __init__(self, online_addr: str, *, session_key: bytes, session_iv: bytes,
@@ -785,6 +876,7 @@ class Matchmaker:
             return None
         self._writer = writer
         fr = FrameReader(reader)
+        handle: Optional[GatewayHandle] = None
         try:
             sock = writer.get_extra_info("socket")
             if sock:
@@ -799,21 +891,39 @@ class Matchmaker:
             await self._send_matchstart()
             self._stop_hb = asyncio.Event()
             hb = asyncio.create_task(self._heartbeat_loop())
+            assignment = None
             try:
-                return await self._wait_for_0300(fr)
+                assignment = await self._wait_for_0300(fr)
             finally:
-                self._stop_hb.set()
-                try:
-                    await asyncio.wait_for(hb, timeout=2.0)
-                except (asyncio.TimeoutError, asyncio.CancelledError):
-                    hb.cancel()
+                if assignment is None:
+                    # failure: stop the heartbeat here; the outer
+                    # finally below closes the connection.
+                    self._stop_hb.set()
+                    try:
+                        await asyncio.wait_for(hb, timeout=2.0)
+                    except (asyncio.TimeoutError, asyncio.CancelledError):
+                        hb.cancel()
+            if assignment is None:
+                return None
+            # SUCCESS: the gateway connection stays OPEN for the whole
+            # UDP session (UDP_RX_RESEARCH_2026-12-03 finding #1 — the
+            # reference flow keeps it open and keeps reading it; closing
+            # it at the 0300 may tear the assignment down server-side).
+            # The heartbeat keeps running and a drain task keeps reading
+            # gateway frames; the caller owns the handle and closes it
+            # after its session ends.
+            handle = GatewayHandle(reader, writer, fr, self._stop_hb, hb)
+            handle.start_drain()
+            assignment.gateway = handle
+            return assignment
         finally:
-            try:
-                writer.close()
-                await writer.wait_closed()
-            except Exception:
-                pass
-            self._writer = None
+            if handle is None:
+                try:
+                    writer.close()
+                    await writer.wait_closed()
+                except Exception:
+                    pass
+                self._writer = None
 
     async def _auth(self, fr: FrameReader) -> bool:
         auth_enc = _aes_encrypt(self.jwt.encode(), self.key, self.iv)

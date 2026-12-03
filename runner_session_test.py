@@ -255,6 +255,11 @@ async def run_session(bundle, online_addr):
         if assignment is not None and (not assignment.port
                                        or not assignment.host):
             log(f"  ⏭️  0300 gave unusable server {assignment.server!r}")
+            # a successful matchmake leaves the gateway connection open
+            # (assignment.gateway) — close it before discarding
+            gw = getattr(assignment, "gateway", None)
+            if gw is not None:
+                await gw.close()
             assignment = None
         if assignment is not None:
             break
@@ -292,7 +297,14 @@ async def run_session(bundle, online_addr):
         idle_timeout_s=30.0,
         max_duration_s=MAX_MATCH_S,
         log=log)
-    sr = await session.run()
+    try:
+        sr = await session.run()
+    finally:
+        # the gateway connection stayed open for the whole session
+        # (assignment.gateway, research finding #1) — close it now
+        gw = getattr(assignment, "gateway", None)
+        if gw is not None:
+            await gw.close()
     res.update({
         "rx": sr.packets_received,
         "tx": sr.packets_sent,

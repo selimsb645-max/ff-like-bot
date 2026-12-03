@@ -185,8 +185,12 @@ class SessionResult:
 
 
 class _UdpProtocol(asyncio.DatagramProtocol):
-    def __init__(self, queue: asyncio.Queue):
+    def __init__(self, queue: asyncio.Queue, include_addr: bool = False):
         self.queue = queue
+        # include_addr: queue (data, addr) pairs instead of bare data —
+        # used by JxeMatchSession, whose socket is unconnected, so the
+        # source of each datagram is information, not noise.
+        self.include_addr = include_addr
         self.transport = None
         self.closed = False
 
@@ -195,7 +199,7 @@ class _UdpProtocol(asyncio.DatagramProtocol):
 
     def datagram_received(self, data, addr):
         try:
-            self.queue.put_nowait(data)
+            self.queue.put_nowait((data, addr) if self.include_addr else data)
         except asyncio.QueueFull:
             pass
 
@@ -446,10 +450,13 @@ class JxeMatchSession:
         self._transport = None
         self._last_recv = 0.0
         self._t0 = 0.0
+        self._seen_sources = set()
 
     def _send(self, pkt: bytes, label: str = ""):
         if self._transport and not self._proto.closed:
-            self._transport.sendto(pkt)
+            # the socket is unconnected (research finding #2): every
+            # datagram names its destination explicitly
+            self._transport.sendto(pkt, (self.a.host, self.a.port))
             self.result.packets_sent += 1
             if label:
                 self.log(f"    -> {label} ({len(pkt)} B)")
@@ -466,10 +473,20 @@ class JxeMatchSession:
             return None
         return cmd if cmd in (up.CMD_MATCH_END, up.CMD_DEAD) else None
 
-    def _handle(self, pkt: bytes) -> bool:
+    def _handle(self, pkt: bytes, addr=None) -> bool:
         """Process one received datagram. Returns True on match end."""
         self._last_recv = time.time()
         self.result.packets_received += 1
+        if addr is not None and addr not in self._seen_sources:
+            # the socket is unconnected, so datagrams from ANY source
+            # count as activity — log where they actually came from
+            # (research finding #2: replies may originate from a proxy
+            # address rather than the 0300's server_addr, which a
+            # connected socket would silently drop)
+            self._seen_sources.add(addr)
+            note = "" if (addr[0], addr[1]) == (self.a.host, self.a.port) \
+                else f" — NOT the assigned endpoint {self.a.server}"
+            self.log(f"    [rx] datagram source {addr[0]}:{addr[1]}{note}")
         if not self.result.joined:
             self.result.joined = True
             self.log("    [joined] server is talking to us ✅")
@@ -488,12 +505,16 @@ class JxeMatchSession:
         try:
             if self.endpoint_factory is not None:
                 self._transport, self._proto = await self.endpoint_factory(
-                    lambda: _UdpProtocol(self._queue),
+                    lambda: _UdpProtocol(self._queue, include_addr=True),
                     (self.a.host, self.a.port))
             else:
+                # UNCONNECTED endpoint (research finding #2): bound
+                # locally only; sends name the destination per datagram
+                # (see _send) and replies from ANY source are received
+                # — the reference flow's plain sendto/recvfrom socket.
                 self._transport, self._proto = await loop.create_datagram_endpoint(
-                    lambda: _UdpProtocol(self._queue),
-                    remote_addr=(self.a.host, self.a.port))
+                    lambda: _UdpProtocol(self._queue, include_addr=True),
+                    local_addr=("0.0.0.0", 0))
         except Exception as e:
             self.result.end_reason = f"udp_connect_failed:{e}"[:80]
             return self.result
@@ -526,7 +547,7 @@ class JxeMatchSession:
                 return
             got = await self._next_packet(timeout=min(0.05, end - time.time()))
             if got is not None:
-                self._handle(got)
+                self._handle(got[0], got[1])
 
     async def _presence_loop(self):
         next_ping = time.time()
@@ -552,7 +573,7 @@ class JxeMatchSession:
                 self._send(up.jx_pkt_fire(self.key))
                 next_fire = now + random.uniform(*self.fire_interval_s)
             got = await self._next_packet(timeout=0.1)
-            if got is not None and self._handle(got):
+            if got is not None and self._handle(got[0], got[1]):
                 self.result.end_reason = "match_end"
                 return
 
@@ -682,55 +703,64 @@ class UdpMatchEngine:
             self.stats.last_error = "no_0300"
             self.log("  ⏭️  no 0300 assignment — cycle aborted")
             return False
-        if _is_placeholder_host(assignment.host) or not assignment.port:
-            self.stats.last_error = "bad_match_server"
-            self.log(f"  ⏭️  0300 gave unusable server {assignment.server!r}")
-            return False
-        self.stats.matches_started += 1
-        self.stats.current_state = "in_match"
-        self.log(f"  🎮 match {assignment.match_id} on {assignment.server} — joining via UDP")
-        if self.framing == "jxe":
-            try:
-                startup = self._jx_startup_params(assignment)
-            except ValueError as e:
-                self.stats.last_error = "mode_params"
-                self.log(f"  ⏭️  cannot build cmd 448 for mode {self.mode}: {e}")
+        # On success the assignment carries the LIVE gateway connection
+        # (assignment.gateway — research finding #1): it stays open for
+        # the whole UDP session, and this cycle owns closing it, on
+        # every exit path below.
+        try:
+            if _is_placeholder_host(assignment.host) or not assignment.port:
+                self.stats.last_error = "bad_match_server"
+                self.log(f"  ⏭️  0300 gave unusable server {assignment.server!r}")
                 return False
-            session = JxeMatchSession(
-                assignment,
-                account_id=self.login["account_id"],
-                startup=startup,
-                ping_interval_s=float(self.cfg.get("udp_ping_interval_s", DEFAULT_PING_INTERVAL_S)),
-                idle_timeout_s=float(self.cfg.get("udp_jxe_idle_timeout_s", 30.0)),
-                max_duration_s=float(self.cfg.get("udp_jxe_max_match_s", 1500.0)),
-                stop_event=self._stop_event,
-                log=self.log)
-        else:
-            try:
-                auth_params = self._auth_params(assignment)
-            except ValueError as e:
-                self.stats.last_error = "mode_params"
-                self.log(f"  ⏭️  cannot build cmd 448 for mode {self.mode}: {e}")
-                return False
-            session = MatchSession(
-                assignment,
-                account_id=self.login["account_id"],
-                auth_params=auth_params,
-                ping_interval_s=float(self.cfg.get("udp_ping_interval_s", DEFAULT_PING_INTERVAL_S)),
-                idle_timeout_s=float(self.cfg.get("udp_idle_timeout_s", DEFAULT_IDLE_TIMEOUT_S)),
-                handshake_timeout_s=float(self.cfg.get("udp_handshake_timeout_s", DEFAULT_HANDSHAKE_TIMEOUT_S)),
-                max_duration_s=float(self.cfg.get("udp_max_match_s", DEFAULT_MAX_MATCH_S)),
-                stop_event=self._stop_event,
-                log=self.log)
-        res = await session.run()
-        self.last_session_result = res
-        self.log(f"  🏁 match ended: joined={res.joined} reason={res.end_reason} "
-                 f"dur={res.duration_s:.0f}s rx={res.packets_received}")
-        # A cycle only counts as a played match (rest-gap pacing, fleet
-        # match counts) when the server actually took us into the match:
-        # a join confirmation, or a substantial flow of match packets.
-        # A session that never got in is a failed attempt, not a match.
-        return bool(res.joined or res.packets_received >= 10)
+            self.stats.matches_started += 1
+            self.stats.current_state = "in_match"
+            self.log(f"  🎮 match {assignment.match_id} on {assignment.server} — joining via UDP")
+            if self.framing == "jxe":
+                try:
+                    startup = self._jx_startup_params(assignment)
+                except ValueError as e:
+                    self.stats.last_error = "mode_params"
+                    self.log(f"  ⏭️  cannot build cmd 448 for mode {self.mode}: {e}")
+                    return False
+                session = JxeMatchSession(
+                    assignment,
+                    account_id=self.login["account_id"],
+                    startup=startup,
+                    ping_interval_s=float(self.cfg.get("udp_ping_interval_s", DEFAULT_PING_INTERVAL_S)),
+                    idle_timeout_s=float(self.cfg.get("udp_jxe_idle_timeout_s", 30.0)),
+                    max_duration_s=float(self.cfg.get("udp_jxe_max_match_s", 1500.0)),
+                    stop_event=self._stop_event,
+                    log=self.log)
+            else:
+                try:
+                    auth_params = self._auth_params(assignment)
+                except ValueError as e:
+                    self.stats.last_error = "mode_params"
+                    self.log(f"  ⏭️  cannot build cmd 448 for mode {self.mode}: {e}")
+                    return False
+                session = MatchSession(
+                    assignment,
+                    account_id=self.login["account_id"],
+                    auth_params=auth_params,
+                    ping_interval_s=float(self.cfg.get("udp_ping_interval_s", DEFAULT_PING_INTERVAL_S)),
+                    idle_timeout_s=float(self.cfg.get("udp_idle_timeout_s", DEFAULT_IDLE_TIMEOUT_S)),
+                    handshake_timeout_s=float(self.cfg.get("udp_handshake_timeout_s", DEFAULT_HANDSHAKE_TIMEOUT_S)),
+                    max_duration_s=float(self.cfg.get("udp_max_match_s", DEFAULT_MAX_MATCH_S)),
+                    stop_event=self._stop_event,
+                    log=self.log)
+            res = await session.run()
+            self.last_session_result = res
+            self.log(f"  🏁 match ended: joined={res.joined} reason={res.end_reason} "
+                     f"dur={res.duration_s:.0f}s rx={res.packets_received}")
+            # A cycle only counts as a played match (rest-gap pacing, fleet
+            # match counts) when the server actually took us into the match:
+            # a join confirmation, or a substantial flow of match packets.
+            # A session that never got in is a failed attempt, not a match.
+            return bool(res.joined or res.packets_received >= 10)
+        finally:
+            gw = getattr(assignment, "gateway", None)
+            if gw is not None:
+                await gw.close()
 
     def _merged_mode_fields(self, assignment: MatchAssignment) -> dict:
         """Mode preset fields with 0300-carried overrides applied —
