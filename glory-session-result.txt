@@ -1,6 +1,6 @@
 GLORY SESSION TEST RESULT
-account_id: 19317688518
-gateway: 202.81.106.76:39699
-matchmaking_attempts: 3
+account_id: 19317754237
+gateway: 202.81.106.11:39699
+matchmaking_attempts: 12
 0300: no
 error: no_0300
