@@ -19,3 +19,6 @@ guard_url.txt
 external_tokens_cache.json
 token_cache.json
 stage_log.jsonl
+
+# squad session bundle — live session keys, never commit
+squad_bundle.json
