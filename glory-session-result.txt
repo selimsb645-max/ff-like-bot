@@ -1,13 +1,6 @@
 GLORY SESSION TEST RESULT
-account_id: 19317397905
-gateway: 202.81.106.16:39699
-matchmaking_attempts: 1
-0300: yes
-match_id: 2128281644500135936
-endpoint: 38.54.70.191:10015
-rx_packets: 0
-tx_packets: 22
-joined: False
-end_reason: idle_timeout
-duration_s: 30.1
-verdict: RX=0 — assignment received but the match server stayed silent on the runner too
+account_id: 19317688518
+gateway: 202.81.106.76:39699
+matchmaking_attempts: 3
+0300: no
+error: no_0300
