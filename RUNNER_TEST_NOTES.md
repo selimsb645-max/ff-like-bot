@@ -67,3 +67,103 @@ window is hours).
   3 = GetLoginData failed (stale login? bundle too old — re-login
   locally and re-dispatch); 4 = no 0300 after 3 attempts.
 - The result file never contains the JWT, key, IV, or the bundle.
+
+## Runner squad build (2026-12-03)
+
+The 4-account team variant of this test: `runner_squad_test.py` runs
+the FULL squad flow on the runner — staggered presence connects →
+team formation → all-member start → a 0300 per member → each
+member's jx UDP session concurrently, presence held open. It reuses
+`levelbot/team_session.PresenceSession` + `levelbot.squad.SquadCoordinator`
+as-is. Solo queuing starves (see the single-account notes above);
+the team flow is the one that matched live from the VM (clean shot
+2), and on the runner the UDP rx per member is finally observable.
+
+### Files pushed
+
+Commit **`94d2a12f848955dbdbef345f482986aaf385ed4d`** on main
+(snapshot push, read-back verified byte-identical + py_compile):
+
+- `runner_squad_test.py` — the runner entry point (new)
+- `levelbot/build_squad_bundle.py` — the local bundle builder (new)
+- `levelbot/team_proto.py`, `levelbot/team_session.py`,
+  `levelbot/squad.py` — the team layer (new to this repo)
+- `levelbot/clean_shot2.py` — the local staggered shot the runner
+  flow mirrors (new to this repo)
+- `glory-squad-test.yml.txt` — the workflow template (below)
+- `.gitignore` — now ignores `squad_bundle.json`
+
+(Deps already on main from the single-account build:
+`levelbot/matchmaking.py`, `match_session.py`, `udp_proto.py`,
+`matchstart_template_br.hex`. `guestgen2/`, `bd_pool.json` and
+`squad_bundle.json` are NEVER pushed.)
+
+### The squad bundle Muse must produce
+
+One JSON object, stored as the repo secret **`GLORY_SQUAD_BUNDLE`**:
+
+```json
+{"members": [ <minimal bundle>, <minimal bundle>,
+              <minimal bundle>, <minimal bundle> ]}
+```
+
+Each member bundle is the single-account minimal format — `jwt`,
+`key_hex`, `iv_hex`, `account_id`, `region`, `remote_version`,
+`kts`, `online_addr` — plus `uid` and `whisper_addr` when the
+builder emits them. NO passwords, NO `enc_login` (so no EXP
+readback on the runner — the result block is the deliverable).
+
+Build it locally from 4 FRESH accounts (one recipe login each) with:
+
+```bash
+cd ~/workspace/ff-repo-work
+python -m levelbot.build_squad_bundle <uid1> <uid2> <uid3> <uid4>
+```
+
+It prints the compact JSON and writes `squad_bundle.json` (repo
+root, gitignored). Build → set the secret → dispatch IMMEDIATELY:
+the JWTs and gateway sessions are freshest at build time and the
+accounts' life window is hours.
+
+### Create the workflow (browser — the connector returns 403 on
+`.github/workflows/*`)
+
+1. In the repo on github.com: **Add file → Create new file**, name
+   it `.github/workflows/glory-squad-test.yml`.
+2. Paste the contents of **`glory-squad-test.yml.txt`** (committed
+   at the repo root in the commit above) verbatim and commit it.
+   It mirrors `glory-session-test.yml`: `workflow_dispatch` only,
+   ubuntu-latest, Python 3.12, `pip install pycryptodome`, runs
+   `python3 runner_squad_test.py` with the `GLORY_SQUAD_BUNDLE`
+   secret, and commits `glory-squad-result.txt` back on `always()`.
+
+### Set the secret
+
+Settings → Secrets and variables → Actions → New repository secret
+(or update the existing one): name **`GLORY_SQUAD_BUNDLE`**, value =
+the compact JSON from the builder. The secret is the ONLY place
+besides the local gitignored `squad_bundle.json` the bundle may
+live — never commit it, and the runner script never prints it.
+
+### Dispatch steps
+
+1. Locally: birth (if needed) + build the squad bundle from 4 fresh
+   accounts (builder above).
+2. Set/refresh the `GLORY_SQUAD_BUNDLE` secret with that JSON.
+3. Confirm the workflow file exists (browser step above) — one-time.
+4. Actions → “Glory Squad Test (team UDP leg)” → Run workflow.
+5. Read the committed `glory-squad-result.txt` on main (the job
+   commits it back even on failure) or the job log.
+
+### Reading the result
+
+- Per member: `online / invited / accepted / 0300` plus, when a
+  session ran, `udp_tx / udp_rx / joined / end`.
+- **`udp_rx` > 0 for the members — THE success marker** (the match
+  servers talking back to the whole squad — impossible from the VM).
+- Exit codes: 0 = at least 2 members got a 0300; 2 = bundle
+  missing/malformed/incomplete (see `error:` line); 5 = fewer than
+  2 members assigned (or fewer than 2 came online).
+- Tunables: `GLORY_STAGGER_S` (presence-connect spacing, default
+  25), `GLORY_MAX_MATCH_S` (per-match cap, default 600).
+- The result file never contains a JWT, key, IV, or the bundle.
