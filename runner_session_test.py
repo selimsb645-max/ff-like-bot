@@ -55,8 +55,8 @@ from levelbot.match_session import JxeMatchSession, MODE_PRESETS
 
 RESULT_PATH = ROOT / "glory-session-result.txt"
 
-MM_ATTEMPTS = int(os.environ.get("GLORY_MM_ATTEMPTS", "3"))
-WAIT_0300_S = float(os.environ.get("GLORY_WAIT_0300_S", "90"))
+MM_ATTEMPTS = int(os.environ.get("GLORY_MM_ATTEMPTS", "12"))
+WAIT_0300_S = float(os.environ.get("GLORY_WAIT_0300_S", "60"))
 MAX_MATCH_S = float(os.environ.get("GLORY_MAX_MATCH_S", "600"))
 
 
@@ -233,15 +233,22 @@ def get_login_data(bundle):
 
 
 # ── matchmaking + one UDP session ────────────────────────────────────
-async def run_session(bundle, online_addr):
+async def run_session(bundle, online_addr, gateways=None):
     """-> (result dict, exit code)."""
-    res = {"gateway": online_addr, "attempts": 0, "got_0300": False}
+    # Matchmaking success proved TIME/GATEWAY-VARYING on 2026-12-03
+    # (same account+gateway flipping between auth-fail, no-0300 and a
+    # first-try 0300 within minutes) — so cycle every gateway the
+    # bundle carries and keep requeuing like the real bots do.
+    gws = [g for g in (gateways or []) if g] or [online_addr]
+    res = {"gateway": gws[0], "attempts": 0, "got_0300": False}
     assignment = None
     for i in range(1, MM_ATTEMPTS + 1):
         res["attempts"] = i
-        log(f"  🔄 matchmaking attempt #{i} (BR)…")
+        gw_addr = gws[(i - 1) % len(gws)]
+        res["gateway"] = gw_addr
+        log(f"  🔄 matchmaking attempt #{i} (BR) via {gw_addr}…")
         mm = Matchmaker(
-            online_addr,
+            gw_addr,
             session_key=bundle["_key"], session_iv=bundle["_iv"],
             jwt=bundle["jwt"], account_id=bundle["account_id"],
             kts=bundle["kts"], region=bundle["region"], mode="br",
@@ -365,7 +372,10 @@ def main():
         online_addr, whisper_addr = servers
         log(f"  online={online_addr} whisper={whisper_addr}")
 
-    res, code = asyncio.run(run_session(bundle, online_addr))
+    gateways = [str(g) for g in (bundle.get("gateways") or []) if g]
+    if online_addr not in gateways:
+        gateways.insert(0, online_addr)
+    res, code = asyncio.run(run_session(bundle, online_addr, gateways))
     lines = ["GLORY SESSION TEST RESULT",
              f"account_id: {bundle['account_id']}",
              f"gateway: {res.get('gateway', online_addr)}",
