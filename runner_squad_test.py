@@ -36,11 +36,14 @@ replay GetLoginData with) — the result block is the deliverable.
 
 EXIT CODES
   0  at least 2 members received a 0300 assignment
-  2  bundle missing / malformed / incomplete
+  2  bundle missing / malformed / incomplete, or a member fails the
+     pre-flight integrity gate (e.g. a jwt truncated in transfer) —
+     in that case NO connection is attempted at all
   5  fewer than 2 members received a 0300
 """
 
 import asyncio
+import hashlib
 import json
 import os
 import sys
@@ -152,6 +155,51 @@ def load_squad():
     return logins, None
 
 
+# ── pre-flight integrity gate ────────────────────────────────────────
+# A member bundle can arrive silently corrupted in transfer (the
+# 2026-12-03 live run: one jwt reached the secret truncated to ~559
+# of 815 chars, which built a short auth packet and wasted the run).
+# load_squad() only checks presence/shape; this gate re-checks the
+# DECODED login dicts for the values the wire actually depends on,
+# prints a comparable fingerprint per member (account_id + jwt length
+# + sha256(jwt) prefix — never the token itself), and refuses to
+# spend a single connection on a bundle that cannot be whole.
+MIN_JWT_LEN = 800
+
+
+def integrity_gate(logins):
+    """-> list of (account_id, [reason, ...]) for failing members.
+
+    Prints one integrity line per member as a side effect."""
+    failures = []
+    for m in logins:
+        aid = m["account_id"]
+        jwt = m["jwt"]
+        digest = (hashlib.sha256(jwt.encode()).hexdigest()[:10]
+                  if isinstance(jwt, str) else "n/a")
+        problems = []
+        if not isinstance(jwt, str) or len(jwt) < MIN_JWT_LEN:
+            problems.append(
+                f"jwt length {len(jwt) if isinstance(jwt, str) else 'n/a'} "
+                f"< {MIN_JWT_LEN} (truncated in transfer?)")
+        if len(m["key"]) not in (16, 24, 32):
+            problems.append(f"key is {len(m['key'])}B, want 16/24/32B")
+        if len(m["iv"]) != 16:
+            problems.append(f"iv is {len(m['iv'])}B, want 16B")
+        if not isinstance(aid, int) or aid <= 0:
+            problems.append(f"account_id {aid!r} is not a positive int")
+        if ":" not in str(m["online_addr"]):
+            problems.append(
+                f"online_addr {m['online_addr']!r} has no ':' port")
+        log(f"  [integrity] account_id={aid} jwt_len="
+            f"{len(jwt) if isinstance(jwt, str) else 'n/a'} "
+            f"sha256(jwt)[:10]={digest} "
+            + ("OK" if not problems else "FAIL: " + "; ".join(problems)))
+        if problems:
+            failures.append((aid, problems))
+    return failures
+
+
 # ── the run: staggered connects, then ONE coordinator cycle ─────────
 async def run_squad(members):
     presessions = {}
@@ -207,6 +255,19 @@ def main():
         write_result(["GLORY SQUAD TEST RESULT",
                       "stage: bundle",
                       f"error: {err}"])
+        return 2
+
+    # Pre-flight integrity gate — BEFORE any presence connect. A
+    # bundle that fails here never spends an auth attempt.
+    failures = integrity_gate(members)
+    if failures:
+        lines = ["GLORY SQUAD TEST RESULT",
+                 "stage: bundle",
+                 "error: bundle integrity gate failed — "
+                 "no connection attempted"]
+        for aid, problems in failures:
+            lines.append(f"member {aid}: " + "; ".join(problems))
+        write_result(lines)
         return 2
 
     # Version discipline (udp_proto._version_ok): the cmd-448 version

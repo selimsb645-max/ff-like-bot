@@ -167,3 +167,22 @@ live — never commit it, and the runner script never prints it.
 - Tunables: `GLORY_STAGGER_S` (presence-connect spacing, default
   25), `GLORY_MAX_MATCH_S` (per-match cap, default 600).
 - The result file never contains a JWT, key, IV, or the bundle.
+
+### Pre-flight integrity gate (2026-12-03)
+
+`runner_squad_test.py` now runs an integrity gate BEFORE any presence
+connect. In the first live squad run, one member's jwt arrived in the
+secret truncated (~559 of 815 chars — transfer corruption), which
+silently built a short auth packet and wasted the run; the gate makes
+that failure mode impossible to miss. Per member it validates:
+jwt length >= 800, key decodes to 16/24/32B, iv to 16B, account_id a
+positive int, online_addr contains ":". It prints one line per member
+— account_id, jwt length, first 10 hex chars of sha256(jwt) — so the
+runner's view can be compared against the local bundle without
+exposing the token. If ANY member fails, the result block is written
+with `stage: bundle` + the failing member(s)/reason(s) and the script
+exits 2 WITHOUT attempting a connection. Verified locally: a dummy
+bundle with a 559-char jwt exits 2 at the gate with no connect
+attempted; a valid dummy bundle passes the gate and proceeds as
+before; offline suites (test_team 61, test_br_glory 48, test_udp_core,
+test_hardening) all green.
