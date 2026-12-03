@@ -122,6 +122,19 @@ def _aes_encrypt(data: bytes, key: bytes, iv: bytes) -> bytes:
     return AES.new(key, AES.MODE_CBC, iv).encrypt(pad(data, AES.block_size))
 
 
+def build_ping_packet(key: bytes, iv: bytes,
+                      send_len_bytes: int = 4) -> bytes:
+    """The gateway heartbeat frame the Matchmaker sends while waiting
+    for the 0300: [0e14][len][AES(b"\\x08\\x20")] with the session
+    key/iv. Shared with team_session.PresenceSession, whose connection
+    must behave exactly like a Matchmaker connection that simply
+    hasn't sent MatchStart yet (fix round 2, 2026-12-03: the raw
+    2-byte `02 19` keepalive the presence layer used before is the
+    prime suspect for the server's immediate 0b00 disconnects)."""
+    body = _aes_encrypt(b"\x08\x20", key, iv)
+    return OP_PING + len(body).to_bytes(int(send_len_bytes), "big") + body
+
+
 # ── minimal protobuf reader (0300 payloads) ──────────────────────────
 def _read_varint(buf, off):
     r, s = 0, 0
@@ -962,8 +975,7 @@ class Matchmaker:
         await self._writer.drain()
 
     def _ping_packet(self) -> bytes:
-        body = _aes_encrypt(b"\x08\x20", self.key, self.iv)
-        return OP_PING + len(body).to_bytes(self.send_len_bytes, "big") + body
+        return build_ping_packet(self.key, self.iv, self.send_len_bytes)
 
     async def _heartbeat_loop(self, interval: float = 1.0):
         pkt = self._ping_packet()
