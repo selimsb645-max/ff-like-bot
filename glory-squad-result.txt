@@ -1,0 +1,3 @@
+GLORY SQUAD TEST RESULT
+stage: presence
+error: fewer than 2 members came online
