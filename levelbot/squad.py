@@ -6,9 +6,14 @@ In-process shared state exactly like both reference bots: a peer
 registry of PresenceSessions, a leader (lowest uid — the JXE rule),
 and the guild bot's formation flow:
 
-  create (cmd 1) -> invite cycle (re-invite every not-yet-joined
-  member every ~4 s, abort after ~120 s) -> members accept (cmd 4,
-  wire-echoed group_id) -> ready (cmd 15) -> start phase (fix
+  create (cmd 1) -> join cycle (re-join every not-yet-joined member
+  every ~4 s, abort after ~120 s): members JOIN BY REFERENCE —
+  cmd 4 with inviter = leader and the group reference = the team's
+  f14 token from the leader's subtype-1 state (A/B-proven
+  2026-12-03; the pre-fix "wire-echoed group_id" was the leader's
+  name hex and never registered). The leader's invites (cmd 2)
+  cycle alongside, and "joined" is counted ONLY from subtype-6/8
+  roster broadcasts (the oracle) -> ready (cmd 15) -> start phase (fix
   round 4): EVERY online member sends cmd 9 on the same ~5 s loop
   until its own 0300 arrives — the guild bot has all members send
   the start packet, and live round (clean shot 2, 2026-12-03
@@ -58,14 +63,16 @@ class SquadCoordinator:
 
     def __init__(self, members, *, region: str = "BD", log=print,
                  version: Optional[str] = None,
-                 create_wait_s: float = 4.0,
-                 invite_cycle_wait_s: float = 4.0,
-                 invite_max_time_s: float = 120.0,
+                 create_wait_s: float = 0.5,
+                 invite_cycle_wait_s: float = 2.0,
+                 invite_max_time_s: float = 20.0,
                  team_fresh_interval_s: float = 3.0,
-                 ready_wait_s: float = 1.0,
-                 start_interval_s: float = 5.0,
-                 start_timeout_s: float = 180.0,
+                 ready_wait_s: float = 0.3,
+                 start_interval_s: float = 2.0,
+                 start_timeout_s: float = 10.0,
+                 start_hold_s: float = 50.0,
                  session_kwargs: Optional[dict] = None,
+                 previous_team_token: Optional[str] = None,
                  presessions: Optional[dict] = None):
         if len(members) != 4:
             raise ValueError(
@@ -81,7 +88,16 @@ class SquadCoordinator:
         self.ready_wait_s = float(ready_wait_s)
         self.start_interval_s = float(start_interval_s)
         self.start_timeout_s = float(start_timeout_s)
+        # total start-phase budget across windows in the SAME team
+        # (queue hold, 2026-12-05 — see _ready_and_start)
+        self.start_hold_s = float(start_hold_s)
         self.session_kwargs = dict(session_kwargs or {})
+        # the team token the PREVIOUS round played in (carried
+        # across coordinators by the caller): a create returning it
+        # again means the zombie team survived — see _form_team
+        self.previous_team_token = previous_team_token
+        self.team_token = None
+        self._zombie_retried = False
         # account_id -> PresenceSession already connected by the
         # caller (the interleaved live runner: login -> connect per
         # account, the reference bots' per-bot interleave). Callbacks
@@ -103,6 +119,12 @@ class SquadCoordinator:
 
         self.sessions = {}          # account_id -> PresenceSession
         self.session_results = {}   # account_id -> SessionResult
+        # Members sent join-by-reference in the FINAL formation
+        # attempt who never appeared on a roster (set at the
+        # formation abort; empty on success or when no join was
+        # sent). Mirrors the phone coordinator — the caller's
+        # lockout escalation reads this (2026-12-05).
+        self.formation_unlisted = set()
         self.member_state = {}      # account_id -> progress flags
         for m in self.members:
             aid = int(m["account_id"])
@@ -113,6 +135,14 @@ class SquadCoordinator:
                 "invited": False,
                 "invite_received": False,
                 "accepted": False,
+                # ORACLE (2026-12-03 ~20:35): `joined` is set ONLY by
+                # a subtype-6/8 roster broadcast listing this member
+                # (see _member_on_roster). `accepted` merely records
+                # that our accept packet was sent — every bot accept
+                # before this oracle existed was silently ignored by
+                # the server while the old _joined_count claimed a
+                # full team.
+                "joined": False,
                 "assignment": None,
                 "session_result": None,
             }
@@ -132,35 +162,74 @@ class SquadCoordinator:
         self.member_state[aid]["assignment"] = assignment
         got = sum(1 for s in self.member_state.values()
                   if s["assignment"] is not None)
-        self.log(f"  [squad] 0300 collected "
-                 f"({got}/{self._target_count}) — {aid}")
+        ex = assignment.extra448 or {}
+        self.log(f"  [squad] 🎮 0300 for {aid} "
+                 f"({got}/{self._target_count}): "
+                 f"match_id={assignment.match_id} "
+                 f"server={assignment.server} "
+                 f"game_mode={ex.get('game_mode', ex.get('mode_id'))} "
+                 f"map_id={ex.get('map_id', ex.get('a0'))} "
+                 f"match_mode={ex.get('match_mode', ex.get('slot_byte'))} "
+                 f"sleep_ms={ex.get('sleep_ms')} "
+                 f"token_len={len(assignment.token or '')}")
         if got >= self._target_count:
             self._all_assigned.set()
 
-    async def _member_on_invite(self, session, info):
-        """A member's invite handler: accept (cmd 4) with the group_id
-        echoed from the notification — up to 3 attempts, 0.8 s apart
-        (the guild bot's member path).
+    def _member_on_roster(self, session, tf):
+        """The registration oracle (2026-12-03 ~20:35): a subtype-6
+        (full) or subtype-8 (partial) roster broadcast listing a
+        member is the ONLY trustworthy proof that member is in the
+        team server-side. Any session's broadcast counts — the
+        server sends subtype 6 to ALL members. Also handles
+        subtype 3 (team-info about the leader's team): for a member
+        it doubles as the invite vehicle in the genuine flow, so it
+        is routed into the accept path with the REAL team token
+        (body f8) preferred over the heuristic's group string."""
+        if tf.subtype in (6, 8):
+            for aid in tf.roster:
+                st = self.member_state.get(int(aid))
+                if st is not None and not st["joined"]:
+                    st["joined"] = True
+                    self.log(f"  [squad] ✅ {aid} JOINED "
+                             f"(subtype-{tf.subtype} roster on "
+                             f"{session.account_id}'s connection)")
+            return
+        if tf.subtype == 1 and session.account_id == self.leader_account_id \
+                and self.leader_account_id in tf.roster:
+            # the leader's post-create state listing itself — the
+            # oracle-grade form of _leader_in_team
+            self._leader_in_team = True
+            return
+        if tf.subtype == 3 and session.account_id != self.leader_account_id:
+            st = self.member_state.get(session.account_id)
+            if st is None or st["joined"] or st["accepted"]:
+                return
+            info = team_proto.parse_invite_notification(
+                tf.raw, own_account_id=session.account_id,
+                own_uid=session.uid)
+            group = tf.tokens[0] if tf.tokens else None
+            inviter = None
+            if info is not None:
+                inviter = info.inviter
+                group = group or info.group_id
+            if inviter is None:
+                inviter = self.leader_account_id
+            if group:
+                asyncio.ensure_future(self._accept_invite(
+                    session, inviter, group))
 
-        `accepted` is a wire fact (fix round 2): it is set ONLY here,
-        only after an invite was actually received on this session AND
-        the accept packet was sent while the session was still online.
-        Nothing else in the coordinator may set it."""
+    async def _accept_invite(self, session, inviter, group_id):
+        """Send the accept (cmd 4) for one invite — shared by the
+        heuristic-invite path and the subtype-3 path."""
         aid = session.account_id
         st = self.member_state[aid]
         st["invite_received"] = True
-        if aid == self.leader_account_id:
-            self.log(f"  [squad] leader {aid} got an invite frame — "
-                     "ignoring (leaders don't accept)")
-            return
-        if st["accepted"]:
-            return
         if not session.connected:
             self.log(f"  [squad] {aid} invite seen but the session "
                      "is not online — not accepting")
             return
         login = self._login_of(aid)
-        pkt = team_proto.build_accept(info.inviter, info.group_id,
+        pkt = team_proto.build_accept(inviter, group_id,
                                       login["key"], login["iv"],
                                       self.version, region=self.region)
         for attempt in range(3):
@@ -180,10 +249,25 @@ class SquadCoordinator:
                          "send — not counting it")
                 return
             st["accepted"] = True
-            self.log(f"  [squad] ✅ {aid} accepted invite "
-                     f"(inviter {info.inviter}, attempt "
-                     f"{attempt + 1})")
+            self.log(f"  [squad] 📤 {aid} accept sent "
+                     f"(inviter {inviter}, attempt {attempt + 1}) "
+                     "— joined only when a roster broadcast "
+                     "confirms it")
             return
+
+    async def _member_on_invite(self, session, info):
+        """A member's heuristic-invite handler: the notification was
+        received and parsed by the session; send the accept. Whether
+        the member actually JOINED is decided by the roster oracle
+        (_member_on_roster), never by this send."""
+        aid = session.account_id
+        if aid == self.leader_account_id:
+            self.log(f"  [squad] leader {aid} got an invite frame — "
+                     "ignoring (leaders don't accept)")
+            return
+        if self.member_state[aid]["joined"]:
+            return
+        await self._accept_invite(session, info.inviter, info.group_id)
 
     def _login_of(self, account_id: int) -> dict:
         for m in self.members:
@@ -192,15 +276,17 @@ class SquadCoordinator:
         raise KeyError(account_id)
 
     def _joined_count(self) -> int:
-        """Members actually in the team: the leader counts via
-        _leader_in_team (set when its create packet went out on a
-        live connection); every other member counts via `accepted`
-        (invite received + accept sent while online)."""
+        """Members actually in the team, per the ORACLE: the leader
+        counts via _leader_in_team (its create produced a subtype-1
+        state listing it); every other member counts ONLY via
+        `joined` — a subtype-6/8 roster broadcast listing them.
+        `accepted` (our accept was sent) does NOT count: the server
+        ignored every such accept in the pre-oracle runs."""
         n = 0
         for aid, s in self.member_state.items():
             if aid == self.leader_account_id:
                 n += 1 if self._leader_in_team else 0
-            elif s["accepted"]:
+            elif s["joined"]:
                 n += 1
         return n
 
@@ -216,12 +302,54 @@ class SquadCoordinator:
             if not await self._open_sessions():
                 return self._assignments()
             if not await self._form_team():
+                # dissolve a partial team so the next round cannot
+                # inherit it (round hygiene, 2026-12-04)
+                if self._leader_in_team:
+                    await self._cleanup_team()
                 return self._assignments()
             await self._ready_and_start()
             await self._play_matches()
+            # ROUND HYGIENE (2026-12-04): a round in which no
+            # member joined a match leaves dead team + matchmaking
+            # state server-side (zombie team — the next create
+            # returns the SAME token and a member can stay locked
+            # out). Leave before the sessions close.
+            if not self._any_match_joined():
+                await self._cleanup_team()
             return self._assignments()
         finally:
             await self._close_sessions()
+
+    def _any_match_joined(self) -> bool:
+        return any(res is not None and res.joined
+                   for res in self.session_results.values())
+
+    async def _cleanup_team(self):
+        """Leave the team on every active member's session
+        (cmd 7, build_leave), the leader LAST (the leader's leave
+        dissolves what is left), and clear the sessions' cached
+        team tokens — the next create must earn a NEW token.
+        Best-effort: failures are logged, never raised."""
+        self.log("  [squad] 🧹 round failed — leaving the team "
+                 "(cmd 7) so the next round starts clean")
+        order = [aid for aid in self.sessions
+                 if aid in self._active_ids]
+        order.sort(key=lambda aid: aid == self.leader_account_id)
+        for aid in order:
+            sess = self.sessions.get(aid)
+            if sess is None:
+                continue
+            sess.team_tokens = ()
+            if not sess.connected:
+                continue
+            login = self._login_of(aid)
+            try:
+                await sess.send_packet(team_proto.build_leave(
+                    aid, login["key"], login["iv"]))
+                self.log(f"  [squad] 🚪 {aid} left the team (cmd 7)")
+            except Exception as e:
+                self.log(f"  [squad] leave err for {aid}: {e}")
+        await asyncio.sleep(0.3)
 
     def _assignments(self) -> dict:
         return {aid: st["assignment"]
@@ -240,6 +368,7 @@ class SquadCoordinator:
             # connected before this coordinator existed
             sess.on_invite = self._member_on_invite
             sess.on_assignment = self._note_assignment
+            sess.on_roster = self._member_on_roster
             self.sessions[aid] = sess
         connect_ok = {}
         if to_connect:
@@ -289,8 +418,35 @@ class SquadCoordinator:
         return True
 
     async def _form_team(self) -> bool:
+        """Formation, with the zombie-team guard (2026-12-04): if
+        formation FAILS inside the PREVIOUS round's team (same
+        token — the round-end leave never dissolved it and a
+        member stayed locked out, the phone run's even rounds),
+        leave once more and re-form ONCE from a fresh create. A
+        repeated token with a COMPLETING roster is a healthy
+        persistent team, not a zombie, and is left alone."""
+        ok = await self._form_team_once()
+        if ok or self._zombie_retried:
+            return ok
+        if not (self.team_token and self.previous_team_token
+                and self.team_token == self.previous_team_token):
+            return ok
+        self._zombie_retried = True
+        self.log("  [squad] ⚠️ formation failed inside the "
+                 "PREVIOUS round's team (zombie) — leaving and "
+                 "re-forming once")
+        await self._cleanup_team()
+        self._leader_in_team = False
+        for aid, st in self.member_state.items():
+            if aid != self.leader_account_id and st["joined"]:
+                st["joined"] = False
+                st["accepted"] = False
+        return await self._form_team_once()
+
+    async def _form_team_once(self) -> bool:
         leader_sess = self.sessions[self.leader_account_id]
         login = self.leader
+        self.formation_unlisted = set()
         self.log("  [squad] 👑 leader creating team (cmd 1)…")
         try:
             await leader_sess.send_packet(team_proto.build_create_team(
@@ -304,6 +460,27 @@ class SquadCoordinator:
         # apart from `accepted`
         self._leader_in_team = True
         await asyncio.sleep(self.create_wait_s)
+
+        # JOIN-BY-REFERENCE (A/B-proven 2026-12-03, two PASSes): a
+        # member joins by sending cmd 4 referencing the leader as
+        # inviter and the team's f14 TOKEN (read off the leader's
+        # own subtype-1 state) as the group reference. No invite
+        # notification is needed — stranger members never receive
+        # one — and the pre-fix flow's echoed "group_id" (the
+        # leader's NAME HEX, mis-extracted by the guild heuristic)
+        # was silently ignored by the server every time. The
+        # leader's gateway invites keep cycling (they surface the
+        # team in genuine clients), and a delivered notification
+        # still triggers _member_on_invite as a secondary path.
+        token = await self._wait_team_token(leader_sess)
+        self.team_token = token
+        if token:
+            self.log(f"  [squad] 🔑 team token from the leader's "
+                     f"state: {token[:24]}…")
+        else:
+            self.log("  [squad] ⚠️ no team token on the leader's "
+                     "state — falling back to notification-only "
+                     "joins")
 
         fresh_task = asyncio.create_task(self._team_fresh_loop())
         try:
@@ -319,8 +496,10 @@ class SquadCoordinator:
                         continue
                     if aid not in self._active_ids:
                         continue    # offline — skipped this cycle
-                    if self.member_state[aid]["accepted"]:
-                        continue
+                    if self.member_state[aid]["joined"]:
+                        continue    # roster-confirmed — done
+                    if token:
+                        await self._join_by_reference(aid, token)
                     try:
                         await leader_sess.send_packet(
                             team_proto.build_invite(
@@ -336,7 +515,7 @@ class SquadCoordinator:
                     self.log(f"  [squad] 📨 invite {aid} "
                              f"(cycle #{cycle})")
                     await asyncio.sleep(0.5)
-                await asyncio.sleep(self.invite_cycle_wait_s)
+                await self._wait_formation_cycle()
         finally:
             self._fresh_stop.set()
             fresh_task.cancel()
@@ -346,15 +525,74 @@ class SquadCoordinator:
                 pass
         joined = self._joined_count()
         if joined < self._target_count:
+            sent = sum(1 for s in self.member_state.values()
+                       if s["accepted"])
+            self.formation_unlisted = {
+                aid for aid, st in self.member_state.items()
+                if aid in self._active_ids
+                and aid != self.leader_account_id
+                and st["accepted"] and not st["joined"]}
             self.log(f"  [squad] ❌ only {joined}/"
-                     f"{self._target_count} joined after "
-                     f"{self.invite_max_time_s:.0f}s — abort, retry "
-                     "next cycle")
+                     f"{self._target_count} roster-confirmed after "
+                     f"{self.invite_max_time_s:.0f}s "
+                     f"({sent} accept(s) sent, never roster-listed) "
+                     "— abort, retry next cycle")
             return False
         self.log(f"  [squad] 🎉 full team ({joined}/"
                  f"{self._target_count}"
                  f"{'' if self._target_count == 4 else ' online'})")
         return True
+
+    async def _wait_formation_cycle(self):
+        """The inter-cycle formation wait, sliced at 0.25 s: the
+        roster oracle completes ~300 ms after a join-by-reference
+        lands, and the moment the team is full formation proceeds
+        — it does not sit out the rest of the cycle the way the
+        pre-fix fixed sleep did (up to 4 s of dead time on every
+        successful formation). Timing defaults were cut 2026-12-04
+        to measured latencies (cycle-speed fix): token ~0.4 s after
+        the create, roster ~300 ms after a join, 4/4 assignments
+        within ~3 s; the 20 s / 10 s caps only fail a stuck round
+        fast so it can re-form."""
+        end = time.time() + self.invite_cycle_wait_s
+        while time.time() < end:
+            if self._joined_count() >= self._target_count:
+                return
+            await asyncio.sleep(0.25)
+
+    async def _wait_team_token(self, leader_sess, timeout_s=6.0):
+        """The team's f14 token from the leader's subtype-1 state
+        (team_session stores it as team_tokens). Polls briefly —
+        the state frame lands ~0.4 s after the create."""
+        t0 = time.time()
+        while time.time() - t0 < timeout_s:
+            if leader_sess.team_tokens:
+                return leader_sess.team_tokens[0]
+            await asyncio.sleep(0.25)
+        return leader_sess.team_tokens[0] if leader_sess.team_tokens \
+            else None
+
+    async def _join_by_reference(self, aid, token):
+        """One join-by-reference send (cmd 4) from the member's own
+        session: inviter = the leader, group reference = the team
+        token. Marks `accepted` (the send happened); `joined` is
+        the roster oracle's call, made in _member_on_roster."""
+        st = self.member_state[aid]
+        sess = self.sessions.get(aid)
+        if sess is None or not sess.connected:
+            return
+        login = self._login_of(aid)
+        pkt = team_proto.build_accept(
+            self.leader_account_id, token, login["key"], login["iv"],
+            self.version, region=self.region)
+        try:
+            await sess.send_packet(pkt)
+        except Exception as e:
+            self.log(f"  [squad] join-by-reference err for {aid}: {e}")
+            return
+        st["accepted"] = True
+        self.log(f"  [squad] 📤 {aid} join-by-reference sent "
+                 "(cmd 4, team token) — roster will confirm")
 
     async def _team_fresh_loop(self):
         """Leader's cmd-72 get-team heartbeat during the invite phase
@@ -402,14 +640,37 @@ class SquadCoordinator:
         tasks = [asyncio.create_task(self._member_start_loop(aid))
                  for aid in self.sessions
                  if aid in self._active_ids]
+        t0 = time.monotonic()
         try:
-            await asyncio.wait_for(self._all_assigned.wait(),
-                                   timeout=self.start_timeout_s)
-        except asyncio.TimeoutError:
-            got = sum(1 for s in self.member_state.values()
-                      if s["assignment"] is not None)
-            self.log(f"  [squad] start window closed with "
-                     f"{got}/{self._target_count} assignments")
+            while True:
+                try:
+                    await asyncio.wait_for(
+                        self._all_assigned.wait(),
+                        timeout=self.start_timeout_s)
+                    break
+                except asyncio.TimeoutError:
+                    got = sum(1 for s in self.member_state.values()
+                              if s["assignment"] is not None)
+                    held = time.monotonic() - t0
+                    if got > 0 or held >= self.start_hold_s:
+                        self.log(
+                            f"  [squad] start window closed with "
+                            f"{got}/{self._target_count} assignments "
+                            f"after {held:.0f}s in the start phase")
+                        break
+                    # QUEUE HOLD (2026-12-05, mirrored from the
+                    # phone tool): a zero-assignment window used to
+                    # end the round — team left, server-side queue
+                    # died with it, next round re-queued from zero
+                    # (2026-12-05 phone run: 51/51 rounds, 0
+                    # assignments). The start loops keep running in
+                    # the SAME team until an assignment lands or the
+                    # hold budget (start_hold_s) is spent.
+                    self.log(
+                        f"  [squad] ⏳ no assignment after "
+                        f"{held:.0f}s — holding the matchmaking "
+                        f"queue in the same team (budget "
+                        f"{self.start_hold_s:.0f}s, no teardown)")
         finally:
             for t in tasks:
                 t.cancel()

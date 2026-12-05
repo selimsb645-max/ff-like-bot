@@ -295,16 +295,21 @@ def pkt_hello(player_id, suffix, key, mask):
     data = f"{player_id}_{suffix}".encode()
     data = data[:16] if len(data) >= 16 else data + b"\x00" * (16 - len(data))
     body = b"\x10\x00\x00\x00" + data + b"\x00" * 9
+    # msg_key: the genuine client draws it fresh per packet from
+    # 0x5a..0x6d (capture 12) — build_pkt's default does exactly
+    # that; the old fixed 0x63 came from a single sample.
     return build_pkt(CMD_HELLO, body, key, mask, reliable=True, order_id=0,
-                     send_option=1, flags=1, msg_key=MSG_KEY_HELLO)
+                     send_option=1, flags=1)
 
 
 def pkt_ack(acked, key, mask, style="regular"):
-    """cmd 2 ACK of a contiguous order id. style="short" is the HELLO ack."""
+    """cmd 2 ACK of a contiguous order id. style="short" is the HELLO ack.
+    The msg_key is drawn fresh per packet like the genuine client's
+    (capture 12: its challenge returns differ from the server's ACK
+    only in that byte — the packet is rebuilt, not echoed)."""
     body = struct.pack("<H", acked & 0xFFFF)
-    mk = MSG_KEY_ACK_HELLO if style == "short" else MSG_KEY_ACK
     return build_pkt(CMD_ACK, body, key, mask, reliable=False, order_id=0,
-                     send_option=0, flags=1, msg_key=mk)
+                     send_option=0, flags=1)
 
 
 def token_tail_len_for(token: str) -> int:
@@ -313,12 +318,18 @@ def token_tail_len_for(token: str) -> int:
     return (2 * len(token)) // 13
 
 
-def pkt_auth447(token, key, mask, order_id=0):
-    """cmd 447 AUTH#1: zigzag string of the token head; carries the JWT."""
-    head = token[:len(token) - token_tail_len_for(token)]
+def pkt_auth447(token, key, mask, order_id=0, head_len=None, offset=0):
+    """cmd 447 AUTH#1: zigzag string of a token segment; carries the JWT.
+    head_len=None keeps the legacy ratio split (tail = 2/13 of the
+    token); an explicit head_len pins the segment length — the JXE
+    layout's fixed 660 (see pkt_auth448_jxe), or one chunk of the
+    genuine multi-447 split (see auth447_split), where offset is
+    the segment's start inside the token."""
+    head = token[offset:offset + head_len] if head_len is not None else \
+        token[offset:len(token) - token_tail_len_for(token)]
     return build_pkt(CMD_AUTH1, zigzag_str(head), key, mask,
                      reliable=True, order_id=order_id,
-                     send_option=2, flags=1, msg_key=MSG_KEY_AUTH_447)
+                     send_option=2, flags=1)
 
 
 # 23-byte constant block inside cmd 448. a0 = field 6 of the 0300
@@ -339,6 +350,16 @@ M448_TAIL = b"\x02\x00"
 def _login_ticks_now() -> int:
     # .NET-ticks-style login timestamp the client embeds in cmd 448.
     return (time.time_ns() // 100) + 621355968000000000 - 400_000_000
+
+
+def login_ticks_at(unix_ts) -> int:
+    """.NET-style ticks for a unix timestamp. Capture 12
+    (2026-12-04) proved the genuine 448's ticks field is the
+    LOGIN moment's .NET ticks: the identical value in all four
+    of the session's 448s, decoding to that session's login
+    time — NOT the ping tick and NOT a per-match value."""
+    return int((float(unix_ts) + 62135596800) * 10_000_000) \
+        - 400_000_000
 
 
 @dataclass
@@ -440,6 +461,204 @@ def pkt_auth448(token, key, mask, player_id, match_id, params: Auth448Params,
     return build_pkt(CMD_AUTH2, body, key, mask, reliable=True,
                      order_id=order_id, send_option=2, flags=1,
                      msg_key=MSG_KEY_AUTH_448)
+
+
+# ═════════════════════════════════════════════════════════════════════
+# GENUINE entry layout — measured from four SUCCESSFUL genuine match
+# entries (Selim's SB Captures 4–7, 2026-12-04; see
+# CAPTURE_ANALYSIS_2026-12-03.md, addendum "captures 4–7"). This is
+# the layout the real client uses and the match server answers:
+#   * 447/448 split: head = min(1060, token_len − 131) in the 447,
+#     the remaining tail in the 448.
+#   * 448 body: player/match varints, 01, mode byte = the 0300's
+#     game_mode, match varint again, the 23-byte BD/map block
+#     (map_id first byte), version "1.132.21", device_id, the 148 B
+#     csoversea stronghold block (JX_CSOVERSEA_BLOCK — the same
+#     captured constant), small fields, login ticks, 02 00, the
+#     match-server IP, the device hash, the token tail. NO login
+#     access-token string anywhere.
+# ═════════════════════════════════════════════════════════════════════
+
+GENUINE_CLIENT_VERSION = "1.132.21"  # the genuine 448's version (diff #6)
+GENUINE_TAIL_KEEP = 131              # 447 head = min(1060, len − 131)
+GENUINE_HEAD_MAX = 1060
+
+
+def auth447_head_len(token_len: int) -> int:
+    """The measured 447/448 token split (captures 4–7, decrypted and
+    byte-verified): cmd 447 carries token[:head], cmd 448 the tail,
+    with head = min(1060, token_len − 131). 791-char token -> 660;
+    1233/1425/1671-char tokens -> 1060."""
+    if token_len <= 0:
+        return 0
+    return max(0, min(GENUINE_HEAD_MAX, token_len - GENUINE_TAIL_KEEP))
+
+
+GENUINE_TAIL_MAX = 660   # the 448 tail never exceeds 660 chars
+
+
+def auth447_split(token_len: int):
+    """(447 chunk lengths, 448 tail length) — the FULL genuine split,
+    extended by capture 12 (2026-12-04) for long tokens: the first
+    447 carries min(1060, len − 131); while the remaining tail
+    would exceed 660, another 447 carries the next 660 chars; the
+    448 carries the rest (<= 660). Byte-verified on nine genuine
+    entries (captures 4–9 + capture 12): len 1996 -> chunks
+    [1060, 660] + tail 276; len 2103 -> [1060, 660] + tail 383;
+    len 1671 -> [1060] + tail 611; len 791 -> [660] + tail 131.
+    (The pre-capture-12 builder sent ONE 447 and put len − 1060
+    in the 448 — a 936-char tail for a 1996 token, a shape the
+    genuine client never sends.)"""
+    if token_len <= 0:
+        return [], 0
+    chunks = [auth447_head_len(token_len)]
+    off = chunks[0]
+    while token_len - off > GENUINE_TAIL_MAX:
+        chunks.append(GENUINE_TAIL_MAX)
+        off += GENUINE_TAIL_MAX
+    return chunks, token_len - off
+
+
+def _m448_block_genuine(map_id=1, region="BD", x=1):
+    """The genuine 448's 23-byte map/region block — byte-verified
+    across NINE captured entries (E1–E5 + capture 12, 2026-12-04):
+    map_id, 6x00, then 01 02 03 01 01 04 <region:2B> 00 01 <x>
+    00 03 01 00 08. Every byte is constant except map_id and <x>;
+    <x> was stable per account across that account's matches
+    (1 in seven samples, 3 in two) — its semantics are NOT
+    attributed. Capture 12 REFUTED the old derivation from the
+    0300's outer field 2 ("room_x"): that account's room_x was 3
+    while its <x> was 1 in all four entries. Callers pass it via
+    GenuineAuth448Params.block_x; the default is the majority
+    value 1."""
+    seg = (bytes([0x01, 0x02, 0x03, 0x01, 0x01, 0x04])
+           + str(region).encode()[:2].ljust(2, b"\x00")
+           + bytes([0x00, 0x01, x & 0xFF, 0x00, 0x03, 0x01, 0x00,
+                    0x08]))
+    return bytes([map_id & 0xFF]) + bytes(6) + seg
+
+
+@dataclass
+class GenuineAuth448Params:
+    """cmd 448 inputs for the GENUINE layout (captures 4–7).
+
+    mode_id is the 0300 assignment's game_mode (its field 7) and
+    map_id its map_id (field 6) — the genuine client copies both
+    from the assignment, they are not mode presets. server_ip is the
+    assignment's match-server host. device_hash is the account's OWN
+    stable 64-hex device identity (same per-account rule as
+    pkt_auth448: required, no default). ticks is the LOGIN moment's
+    .NET ticks (capture 12: identical in every 448 of a session,
+    decoding to the login time); the session supplies it — the
+    builder falls back to login_ticks_at(now).
+    small_pre/small_head_last are legacy: the modelled small-fields
+    word they filled was removed by the capture-12 audit (the
+    genuine packet has no such word — see pkt_auth448_genuine);
+    the fields stay so existing callers keep working."""
+    mode_id: int = 1
+    map_id: int = 1
+    region: str = "BD"
+    block_x: int = 1
+    client_version: str = GENUINE_CLIENT_VERSION
+    device_id: str = "2019121229"        # global version code (APK manifest)
+    server_ip: str = ""
+    device_hash: Optional[str] = None    # per-account, 64 hex chars
+    small_pre: int = 0x09
+    small_head_last: int = 0
+    ticks: Optional[int] = None
+    token_tail_len: Optional[int] = None
+
+
+def pkt_auth448_genuine(token, key, mask, player_id, match_id,
+                        params: GenuineAuth448Params, order_id=1):
+    """cmd 448 AUTH#2 in the GENUINE layout (captures 4–7, audited
+    against capture 12 on 2026-12-04): the guild-lineage layout
+    PLUS the csoversea block and the server-IP field, version
+    "1.132.21", token tail per the measured split — and NO login
+    access-token string.
+
+    Post-csoversea region, as capture 12 byte-proved it: the
+    block's 34-byte struct (WITHOUT the ticks sample frozen into
+    JX_CSOVERSEA_BLOCK — that value dates from the JXE capture),
+    then ONE zigzag ticks value = the LOGIN moment's .NET ticks,
+    then the single 02 00. The pre-audit builder emitted the
+    frozen ticks AND a second (ping-clock) ticks AND a second
+    02 00 AND a modelled [0,0,0,small_pre] word — four divergences
+    in one region, all removed. The struct's own bytes still vary
+    between genuine sessions in ways not yet attributed (see the
+    Part A report); the JX struct bytes are kept as the constant."""
+    if not params.device_hash:
+        raise ValueError(
+            "cmd 448 (genuine) requires the account's own device_hash "
+            "— shared/default device identities are forbidden "
+            "(per-account stable identity rule)")
+    _dh = str(params.device_hash)
+    if len(_dh) != 64 or any(c not in "0123456789abcdefABCDEF" for c in _dh):
+        raise ValueError(
+            "device_hash must be the account's own 64-hex-char hash "
+            f"(got {len(_dh)} chars) — malformed device identity refused")
+    if not _version_ok(params.client_version):
+        raise ValueError(
+            f"client_version {params.client_version!r} is not a known "
+            "global line or the login's version pin — version discipline rule")
+    if params.token_tail_len is not None:
+        tail_len = int(params.token_tail_len)
+    else:
+        tail_len = auth447_split(len(token))[1]
+    tail = token[len(token) - tail_len:] if tail_len else ""
+    ticks = params.ticks if params.ticks is not None else \
+        _login_ticks_now()
+    body = (
+        varint(int(player_id))
+        + varint(int(match_id))
+        + bytes([0x01, params.mode_id & 0xFF])
+        + varint(int(match_id))
+        + _m448_block_genuine(params.map_id, params.region,
+                              params.block_x)
+        + zigzag_str(params.client_version)
+        + zigzag_str(params.device_id)
+        + JX_CSOVERSEA_STRUCT
+        + zz_int(int(ticks)) + M448_TAIL
+        + zigzag_str(str(params.server_ip).split(":")[0])
+        + zigzag_str(_dh.lower().zfill(64))
+        + zigzag_str(tail)
+    )
+    return build_pkt(CMD_AUTH2, body, key, mask, reliable=True,
+                     order_id=order_id, send_option=2, flags=1)
+
+
+# ── post-join client traffic (captures 4–7 §7) ──────────────────────
+# The genuine client, once the server takes it in, streams cmd 2001
+# MOVE (~51–61 B) at ~5 Hz, cmd 105 (34 B) in bursts, cmd 2000 (10 B)
+# and ~1 s cmd-3 PINGs. The MOVE/105 body layouts below are MODELLED
+# on the captured sizes (their plaintext was not part of the entry
+# ground truth); cmd 2000 is an empty reliable packet (10 B exactly).
+
+def pkt_move(team, slot, x, y, z, key, mask, order_id, seq=0):
+    """cmd 2001 MOVE: modelled on the server-spawn body shape
+    ([0, team, slot] + zigzag coords) plus a facing zero, a sequence
+    varint and zero fill to the captured size class (~56 B packet)."""
+    body = (bytes([0, team & 0xFF, slot & 0xFF])
+            + zz_int(int(x)) + zz_int(int(y)) + zz_int(int(z))
+            + zz_int(0) + varint(int(seq)))
+    if len(body) < 36:
+        body += bytes(36 - len(body))
+    return build_pkt(CMD_SPAWN, body, key, mask, reliable=True,
+                     order_id=order_id, send_option=1, flags=1)
+
+
+def pkt_cmd105(tick, key, mask, order_id):
+    """cmd 105: a tick varint + zero fill (~34 B packet, modelled)."""
+    body = varint(int(tick) & 0xFFFFFFFF) + bytes(6)
+    return build_pkt(105, body, key, mask, reliable=True,
+                     order_id=order_id, send_option=1, flags=1)
+
+
+def pkt_cmd2000(key, mask, order_id):
+    """cmd 2000 ECHO_TICK: an empty reliable packet — 10 B on the
+    wire, exactly the captured size."""
+    return build_pkt(2000, b"", key, mask, reliable=True,
+                     order_id=order_id, send_option=1, flags=0)
 
 
 def pkt_ping(tick, key, mask, msg_key=None, extra=b""):
@@ -655,6 +874,13 @@ JX_CSOVERSEA_BLOCK = bytes.fromhex(
     "3137302e3233303b33352e3138352e3138332e35370000000000000100000000000000000000000001"
     "0000ae0600000100000000030200e4fbd3e4b0bea5df110200")
 
+# The csoversea block WITHOUT its last 11 bytes: the ticks sample
+# frozen in JX_CSOVERSEA_BLOCK (a .NET-ticks value from the JXE
+# capture session) and its trailing 02 00. The genuine 448 carries
+# the struct only; the ticks that follow it are the CURRENT
+# session's login ticks, then the single 02 00 (capture 12).
+JX_CSOVERSEA_STRUCT = JX_CSOVERSEA_BLOCK[:137]
+
 
 @dataclass
 class JxAuth448Params:
@@ -686,11 +912,13 @@ def _jx_len_prefixed(data) -> bytes:
     return varint(len(data)) + data
 
 
-def jx_pkt_auth448(token: str, key: bytes, account_id, params: JxAuth448Params) -> bytes:
-    """cmd 448: uleb id block (account, block, 1, mode, block, map),
-    then the mid block: fixed words, region, client version, device id
-    (version code), the csoversea server block, the match-server IP,
-    the optional access token, and the token tail (chars 660+)."""
+def _jx_auth448_body(token: str, account_id, params: JxAuth448Params) -> bytes:
+    """The JXE-layout cmd-448 BODY (framing-agnostic): uleb id block
+    (account, block, 1, mode, block, map), then the mid block: fixed
+    words, region, client version, device id (version code), the
+    ~150 B csoversea stronghold block, the match-server IP, the
+    optional access token, and the token tail (chars 660+, the JXE
+    fixed split)."""
     if not _version_ok(params.client_version):
         raise ValueError(
             f"client_version {params.client_version!r} is not a known "
@@ -707,7 +935,7 @@ def jx_pkt_auth448(token: str, key: bytes, account_id, params: JxAuth448Params) 
     if params.access_token:
         mid += _jx_len_prefixed(str(params.access_token).strip())
     mid += _jx_len_prefixed(tail)
-    body = (
+    return (
         varint(int(account_id))
         + varint(int(params.block_val))
         + varint(1)
@@ -716,8 +944,31 @@ def jx_pkt_auth448(token: str, key: bytes, account_id, params: JxAuth448Params) 
         + varint(int(params.map_id))
         + mid
     )
-    return jx_build_frame(JX_MSG_KEY_AUTH448, CMD_AUTH2, body, key,
-                          order_id=1, flags=1)
+
+
+def jx_pkt_auth448(token: str, key: bytes, account_id, params: JxAuth448Params) -> bytes:
+    """cmd 448 (JXE 0x5A framing): the JXE-layout body from
+    _jx_auth448_body in the seller framing."""
+    return jx_build_frame(JX_MSG_KEY_AUTH448, CMD_AUTH2,
+                          _jx_auth448_body(token, account_id, params),
+                          key, order_id=1, flags=1)
+
+
+def pkt_auth448_jxe(token, key, mask, account_id, params: JxAuth448Params,
+                    order_id=1):
+    """cmd 448, JXE-LAYOUT body in the GENUINE mask framing (the
+    2026-12-04 candidate): the genuine session's handshake answers
+    on the phone, but its guild-lineage 448 (pkt_auth448) drew total
+    server silence in 40/40 phone sessions, while every reference
+    448 we hold — JXE's — carries the csoversea stronghold block +
+    the match-server IP and splits the token at a fixed 660. This
+    builder keeps the genuine framing/HELLO/challenge exactly as
+    they are and swaps ONLY the 448 body for the JXE layout. The
+    pair's 447 must use the same fixed split
+    (pkt_auth447(head_len=JX_TOKEN_HEAD_LEN))."""
+    return build_pkt(CMD_AUTH2, _jx_auth448_body(token, account_id, params),
+                     key, mask, reliable=True, order_id=order_id,
+                     send_option=2, flags=1, msg_key=MSG_KEY_AUTH_448)
 
 
 def jx_pkt_ping(key: bytes) -> bytes:

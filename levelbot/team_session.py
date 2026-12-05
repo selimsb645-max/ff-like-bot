@@ -8,16 +8,18 @@ GetLoginData online address), send our live-proven gateway auth (the
 the seller captures' 0x71/0x72), then hold the connection open across
 team formation, matchmaking AND the UDP match, with:
 
-  * the matchmaking connection's OWN encrypted heartbeat
-    (matchmaking.build_ping_packet — the [0e14] frame the Matchmaker
-    sends while waiting for its 0300) at the Matchmaker's ~1 s
-    cadence, so this connection is indistinguishable from a
-    Matchmaker connection that simply hasn't sent MatchStart yet.
-    FIX ROUND 2 (2026-12-03): the raw 2-byte `02 19` keepalive used
-    before is REMOVED — in the first live run the only post-auth bytes
-    we sent were that keepalive, and the server answered two members
-    with an immediate 0b00 disconnect; no bare keepalive is ever
-    emitted now;
+  * the genuine client's OWN keepalive pattern, as recorded by
+    SB Capture from a real phone session (2026-12-03): ONE
+    encrypted ping (matchmaking.build_ping_packet, region-correct
+    opcode — 0e19 for BD, not the old hardcoded 0e14) shortly
+    after connect, then a bare 2-byte [0x02][region] poke every
+    ~8 s, the metronomic cadence the real client holds across
+    minutes of lobby idle. This SUPERSEDES fix round 2, which
+    removed the bare poke on the theory that it caused 0b00
+    disconnects and flooded an encrypted ping every 1 s instead;
+    the capture refutes that theory (the genuine client pokes
+    continuously and stays online; the 0b00s are auth-admission
+    refusals that precede any keepalive);
   * auth retried up to 3 times on FRESH TCP connections (~2 s apart)
     — gateway auth silence is intermittent (fix round 2);
   * timestamped logging of the first frames in and out, so the next
@@ -56,7 +58,8 @@ from Crypto.Util.Padding import unpad
 from . import team_proto
 from .matchmaking import (ASSIGNMENT_OPCODE, DISCONNECT_OPCODES,
                           FrameReader, _aes_encrypt, _open_gateway,
-                          build_ping_packet, parse_0300, region_byte)
+                          build_ping_packet, build_poke_packet,
+                          parse_0300, region_byte)
 
 logger = logging.getLogger("levelbot.team_session")
 
@@ -73,7 +76,7 @@ class PresenceSession:
 
     def __init__(self, login: dict, online_addr: str, *,
                  region: str = "BD",
-                 hb_interval_s: float = 1.0,
+                 hb_interval_s: float = 8.0,
                  auth_timeout_s: float = 3.0,
                  auth_retries: int = 3,
                  auth_retry_gap_s: float = 2.0,
@@ -97,13 +100,28 @@ class PresenceSession:
         self.auth_retry_gap_s = float(auth_retry_gap_s)
         self.proxy_url = proxy_url
         # callbacks: on_invite(session, InviteInfo),
-        # on_assignment(session, MatchAssignment) — sync or async.
+        # on_assignment(session, MatchAssignment),
+        # on_roster(session, TeamFrame) — sync or async.
         # Plain attributes on purpose: the interleaved live runner
         # connects sessions before the coordinator exists and binds
         # the callbacks afterwards.
         self.on_invite = on_invite
         self.on_assignment = on_assignment
+        self.on_roster = None
         self.log = log
+
+        # ── registration oracle state (2026-12-03 ~20:35) ──
+        # The ONLY trustworthy "joined" signal is a subtype-6 (full)
+        # or subtype-8 (partial) 0500 roster broadcast listing the
+        # member; subtype 1 is the post-create/connect state with
+        # the recipient alone. team_roster mirrors the latest roster
+        # view; own_record_raw keeps this account's profile record
+        # (body f6 of its subtype-1 frame) for join reconstruction.
+        self.team_roster = ()
+        self.team_tokens = ()
+        self.team_code = None
+        self.own_record_raw = None
+        self._roster_event = asyncio.Event()
 
         self.assignment = None
         self.connected = False
@@ -248,19 +266,25 @@ class PresenceSession:
 
     # ── sending ──────────────────────────────────────────────────────
     async def _hb_loop(self):
-        """The Matchmaker heartbeat, verbatim semantics
-        (matchmaking.Matchmaker._heartbeat_loop): the encrypted ping
-        frame goes out immediately, then repeats every ~1 s until
-        stopped. Serialised against team-packet sends."""
-        pkt = build_ping_packet(self.key, self.iv)
+        """The genuine client's keepalive pattern (SB Capture,
+        2026-12-03): the encrypted ping (region-correct opcode)
+        goes out once, immediately; after that the bare
+        [0x02][region] poke repeats every hb_interval_s (~8 s)
+        until stopped. Serialised against team-packet sends."""
+        ping = build_ping_packet(self.key, self.iv, region=self.region)
+        poke = build_poke_packet(self.region)
+        first = True
         while not self._hb_stop.is_set():
+            pkt = ping if first else poke
+            kind = "heartbeat" if first else "keepalive"
+            first = False
             try:
                 async with self._send_lock:
                     if self._writer is None or self._writer.is_closing():
                         break
                     self._writer.write(pkt)
                     await self._writer.drain()
-                self._log_out("heartbeat", pkt)
+                self._log_out(kind, pkt)
             except asyncio.CancelledError:
                 raise
             except Exception:
@@ -390,6 +414,30 @@ class PresenceSession:
             await self._invoke(self.on_assignment, self, m)
 
     async def _handle_invite(self, payload: bytes):
+        # ORACLE first (2026-12-03 ~20:35): a recognisable 0500 team
+        # frame is team STATE, never an invite — the guild heuristic
+        # used to mis-parse the connect-time subtype-1 frame as an
+        # invite (inviter = the record's timestamp field, group_id =
+        # the account name's hex). Roster frames update the oracle
+        # state and are logged with their full roster contents.
+        tf = team_proto.parse_team_frame(payload)
+        if tf is not None and (tf.is_roster or tf.subtype == 3):
+            if tf.is_roster:
+                self.team_roster = tf.roster
+                if tf.own_record_raw is not None:
+                    self.own_record_raw = tf.own_record_raw
+                self._roster_event.set()
+            if tf.tokens:
+                self.team_tokens = tf.tokens
+            if tf.team_code:
+                self.team_code = tf.team_code
+            self.log(f"  [presence {self.account_id}] team frame "
+                     f"subtype={tf.subtype} roster={list(tf.roster)}"
+                     f"{' tokens=' + str(len(tf.tokens)) if tf.tokens else ''}"
+                     f"{' code=' + tf.team_code if tf.team_code else ''}")
+            if self.on_roster is not None:
+                await self._invoke(self.on_roster, self, tf)
+            return
         info = team_proto.parse_invite_notification(
             payload, own_account_id=self.account_id, own_uid=self.uid)
         if info is None:
@@ -400,6 +448,16 @@ class PresenceSession:
                  f"inviter={info.inviter} group={info.group_id[:16]}…")
         if self.on_invite is not None:
             await self._invoke(self.on_invite, self, info)
+
+    async def wait_roster(self, timeout: float = None):
+        """Wait until any roster-carrying 0500 frame has been seen;
+        returns the latest roster tuple (possibly empty)."""
+        try:
+            await asyncio.wait_for(self._roster_event.wait(),
+                                   timeout=timeout)
+        except asyncio.TimeoutError:
+            pass
+        return self.team_roster
 
     async def _invoke(self, cb, *args):
         try:

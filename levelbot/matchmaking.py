@@ -96,7 +96,7 @@ def template_path_for_mode(mode: str) -> Path:
 # the gateway ignoring our MatchStart anyway, flip level_config
 # "udp_send_len_bytes" to 3 — no code change needed.
 OP_MATCH_START = bytes.fromhex("0314")   # the IND instance; see matchstart_opcode()
-OP_PING = bytes.fromhex("0e14")
+OP_PING = bytes.fromhex("0e14")   # the IND instance; build_ping_packet() is region-aware
 DISCONNECT_OPCODES = ("0b00", "0c00", "1e00")
 ASSIGNMENT_OPCODE = "0300"
 
@@ -123,16 +123,33 @@ def _aes_encrypt(data: bytes, key: bytes, iv: bytes) -> bytes:
 
 
 def build_ping_packet(key: bytes, iv: bytes,
-                      send_len_bytes: int = 4) -> bytes:
-    """The gateway heartbeat frame the Matchmaker sends while waiting
-    for the 0300: [0e14][len][AES(b"\\x08\\x20")] with the session
-    key/iv. Shared with team_session.PresenceSession, whose connection
-    must behave exactly like a Matchmaker connection that simply
-    hasn't sent MatchStart yet (fix round 2, 2026-12-03: the raw
-    2-byte `02 19` keepalive the presence layer used before is the
-    prime suspect for the server's immediate 0b00 disconnects)."""
+                      send_len_bytes: int = 4,
+                      region: str = "BD") -> bytes:
+    """The gateway encrypted ping frame: [0x0e][region][len]
+    [AES(b"\\x08\\x20")] with the session key/iv.
+
+    CAPTURE FIX (2026-12-03, SB Capture session of the genuine
+    client): the opcode's second byte is the REGION byte — the
+    genuine BD client sends 0e19. This builder previously emitted
+    the hardcoded OP_PING 0e14 (the IND region byte) on every
+    session, so a BD presence connection announced itself with an
+    India-flavoured ping. The genuine client also sends this frame
+    only rarely (see build_poke_packet for its real idle cadence)."""
     body = _aes_encrypt(b"\x08\x20", key, iv)
-    return OP_PING + len(body).to_bytes(int(send_len_bytes), "big") + body
+    return (bytes([0x0E, region_byte(region)])
+            + len(body).to_bytes(int(send_len_bytes), "big") + body)
+
+
+def build_poke_packet(region: str = "BD") -> bytes:
+    """The genuine client's idle keepalive: a bare 2-byte
+    [0x02][region] poke every ~8 s (SB Capture, 2026-12-03: a
+    metronomic 8.0 s cadence across minutes of lobby idle, each
+    answered by a tiny server frame). Fix round 2 removed this
+    frame on the theory that it caused the server's 0b00
+    disconnects; the capture refutes that — the genuine client
+    sends it continuously and stays online, and the 0b00s are
+    auth-admission refusals that arrive before any keepalive."""
+    return bytes([0x02, region_byte(region)])
 
 
 # ── minimal protobuf reader (0300 payloads) ──────────────────────────
@@ -422,6 +439,19 @@ def parse_0300(payload: bytes, fallback_account_id: int = 0) -> Optional[MatchAs
             _take(sub)
             if not extra448:
                 for key_, f_ in (("a0", 6), ("mode_id", 7), ("slot_byte", 8)):
+                    v_ = to_int(first(sub, f_), -1)
+                    if v_ >= 0:
+                        extra448[key_] = v_
+                # the same sub-message fields under their schema
+                # names (tcp.MatchmakingSussNtf: 5 sleep_ms,
+                # 6 map_id, 7 game_mode, 8 match_mode) — the 448
+                # build + the round log use these; a0/mode_id/
+                # slot_byte above are the legacy aliases the 448
+                # override rule consumes (2026-12-04 logging fix:
+                # the phone run's log could not even state the
+                # assignment's mode because these were never kept)
+                for key_, f_ in (("sleep_ms", 5), ("map_id", 6),
+                                 ("game_mode", 7), ("match_mode", 8)):
                     v_ = to_int(first(sub, f_), -1)
                     if v_ >= 0:
                         extra448[key_] = v_
@@ -975,7 +1005,8 @@ class Matchmaker:
         await self._writer.drain()
 
     def _ping_packet(self) -> bytes:
-        return build_ping_packet(self.key, self.iv, self.send_len_bytes)
+        return build_ping_packet(self.key, self.iv, self.send_len_bytes,
+                                 region=self.region)
 
     async def _heartbeat_loop(self, interval: float = 1.0):
         pkt = self._ping_packet()
