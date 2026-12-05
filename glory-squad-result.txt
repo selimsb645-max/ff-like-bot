@@ -1,27 +1,3 @@
 GLORY SQUAD TEST RESULT
-member 19319006844 (uid 8525015922):
-  online:   True
-  invited:  False
-  accepted: False
-  0300:     yes (match 2128357385027852288 on 134.168.234.153:10017)
-  udp_tx:   22
-  udp_rx:   0
-  joined:   False
-  end:      idle_timeout (30s)
-member 19319011881 (uid 8525017817):
-  online:   False
-  invited:  False
-  accepted: False
-  0300:     no
-member 19319015279 (uid 8525018985):
-  online:   True
-  invited:  True
-  accepted: True
-  0300:     no
-member 19319020291 (uid 8525020344):
-  online:   True
-  invited:  True
-  accepted: True
-  0300:     no
-members_with_0300: 1/4
-verdict: fewer than 2 members assigned — see the per-member block above
+stage: presence
+error: fewer than 2 members came online
