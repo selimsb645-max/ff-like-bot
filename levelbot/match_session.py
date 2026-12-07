@@ -200,6 +200,8 @@ class SessionResult:
     end_reason: str = ""
     cmd100_repeats: int = 0
     framing: str = ""           # "genuine" | "jxe" — the path that ran
+    end_cmd: Optional[int] = None   # JXE dialect: the server cmd that
+    # ended the match (103 MATCH_END / 107 DEAD), when one arrived
 
 
 class _UdpProtocol(asyncio.DatagramProtocol):
@@ -264,6 +266,7 @@ class MatchSession:
         self.log = log
         self.key = assignment.key_bytes
         self.mask = assignment.mask or up.DEFAULT_MASK
+        self._mask_from_assignment = bool(assignment.mask)
         self.tracker = AckTracker()
         self.result = SessionResult()
         self._queue: asyncio.Queue = asyncio.Queue(maxsize=4000)
@@ -361,13 +364,22 @@ class MatchSession:
                 self.result.end_reason = "handshake_failed:hello"
                 return self.result
             ex = self.a.extra448 or {}
+            # the mask this leg's HELLO/448 are encoded with, and
+            # where it came from (ENTRY_AUDIT Finding 6): a DEFAULT
+            # fallback means parse_0300 found no mask in the 0300 —
+            # the server then cannot decode our HELLO at all
+            mask_note = (f"mask={self.mask}"
+                         if self._mask_from_assignment else
+                         f"mask={self.mask} (DEFAULT FALLBACK — "
+                         "parse_0300 found no mask in this 0300)")
             self.log(f"    [0300] match_id={self.a.match_id} "
                      f"server={self.a.server} "
                      f"game_mode={ex.get('game_mode', ex.get('mode_id'))} "
                      f"map_id={ex.get('map_id', ex.get('a0'))} "
                      f"match_mode={ex.get('match_mode', ex.get('slot_byte'))} "
                      f"sleep_ms={ex.get('sleep_ms')} "
-                     f"token_len={len(self.a.token)}")
+                     f"token_len={len(self.a.token)} "
+                     f"{mask_note} key_len={len(self.key)}")
             style = self.auth448_style
             if style == "jxe" and self.jxe_params is None:
                 self.log("    [448] style=jxe requested but no "
@@ -471,9 +483,15 @@ class GenuineMatchSession:
          the server's HELLO echo gets NO reply
       -> cmd-3 PING at ~+1 s — its tick counts down ~2048/s from a
          random ~33–35 M start, the same clock cmd 448 carries
-      -> the AUTH pair ONCE: 447 (token head per the measured
-         split) then 448 (genuine layout) a few ms later; the pair
-         is NEVER re-sent
+      -> the AUTH pair: 447 (token head per the measured split)
+         then 448 (genuine layout) a few ms later, sent
+         ping_pair_gap_s after the pre-pair PING with its reply
+         in hand (ENTRY_AUDIT Finding 4); while unjoined, the
+         genuine reliable layer RETRANSMITS the identical pair
+         at +0.3/+0.6/+1.2/+2.4 s (captures 10/11 — the E1–E5
+         "sent exactly once" reading was an artefact of ACKs
+         landing in 12–168 ms, before any retransmit timer fired;
+         ENTRY_AUDIT Finding 3)
       -> the server's join burst (176 + 100 MATCH_INIT + 101 +
          19x 849 + 99 x2) marks us JOINED, as does the spawn
          stream (2012 / 2001)
@@ -485,17 +503,24 @@ class GenuineMatchSession:
          end_reason="match_end", with the match duration.
          (cmd 107 is a mid-match death event — E5 fired it 17x
          during one match — and never ends the session.)
-      -> REFUSED verdict (cycle-speed fix, 2026-12-04): if no join
-         burst/spawn has arrived within refused_window_s of the
-         AUTH pair, the entry is refused — end_reason="refused".
-         The genuine burst lands +12–168 ms after the 448 in every
-         successful entry (E1–E5); capture 10's refused entries
-         showed NO burst ever, while the server stayed alive and
-         answering elsewhere — a refusal is knowable within
-         seconds, and the pre-fix session sat out the full 30 s
-         idle timeout on every dead entry (the 05:58 phone run:
-         40/40 sessions). The idle timeout remains only as the
-         backstop for a joined-but-frozen match.
+      -> POST-PAIR WINDOW: after the pair the session keeps
+         PINGing and listens for the join burst until
+         refused_window_s (10 s) after the pair; a burst inside
+         the window marks us JOINED and the match plays out
+         normally (server cmd 103 ends it). No MOVE is sent
+         before the burst. When the window passes with no burst
+         the entry is refused — end_reason="refused", logged as
+         the late-silence verdict ("no join burst within 10s of
+         the AUTH pair"). (The genuine burst lands +12–168 ms
+         after the 448 in every successful entry E1–E5. A 40 s
+         persistence window with a MOVE force-start at +11 s
+         was A/B-tested on 2026-12-05 — Lw_Head_Rishu
+         inspection §4.2/§5B — and REVERTED the same day: the
+         16:19 phone run's 11 refused legs produced zero late
+         joins, and the window only doubled the cost of every
+         dead round, ~44–48 s cycles.) The idle timeout is
+         only the backstop for a joined-but-frozen match; it
+         does not end an unjoined leg.
 
     end_reason == "no_reply" (nothing at all came back inside the
     HELLO window) is the squad's ONLY signal to fall back to the
@@ -513,11 +538,13 @@ class GenuineMatchSession:
                  idle_timeout_s: float = 30.0,
                  hello_window_s: float = 10.0,
                  joined_wait_s: float = 15.0,
-                 refused_window_s: float = 7.0,
+                 refused_window_s: float = 10.0,
                  auth_resend_s: float = 2.5,
                  max_duration_s: float = 1500.0,
-                 pre_pair_delay_s: float = 1.0,
+                 pre_pair_delay_s: float = 1.6,
                  pair_gap_s: float = 0.02,
+                 ping_pair_gap_s: float = 0.35,
+                 pair_resend_offsets_s=(0.3, 0.6, 1.2, 2.4),
                  move_interval_s: float = 0.1,
                  fire105_interval_s=(2.0, 4.0),
                  auth448_style: str = "genuine",
@@ -533,16 +560,32 @@ class GenuineMatchSession:
         self.idle_timeout_s = idle_timeout_s
         self.hello_window_s = hello_window_s
         self.joined_wait_s = joined_wait_s
-        # seconds after the AUTH pair with no join burst/spawn
-        # before the entry is declared refused (see class docstring)
+        # seconds after the AUTH pair the session keeps listening
+        # for a join burst/spawn before the entry is declared
+        # refused (see class docstring — post-pair window; the
+        # 40 s persistence A/B of 2026-12-05 was reverted the
+        # same day: it caught nothing in 11 refused legs and
+        # doubled the cost of every dead round)
         self.refused_window_s = refused_window_s
-        # DEPRECATED compat: the genuine pair is sent exactly ONCE
-        # (captures 4–7) — there is no re-send cadence anymore.
-        # Accepted so stored session_kwargs keep working; ignored.
+        # DEPRECATED compat: the old fixed-interval pair re-send.
+        # Accepted so stored session_kwargs keep working; ignored
+        # (the genuine reliable-layer cadence below replaces it).
         self.auth_resend_s = auth_resend_s
         self.max_duration_s = max_duration_s
         self.pre_pair_delay_s = pre_pair_delay_s
         self.pair_gap_s = pair_gap_s
+        # genuine pre-pair timing (ENTRY_AUDIT Finding 4): the pair
+        # leaves 0.25–2.9 s after the pre-pair PING, with the ping's
+        # round-trip complete — the session waits for the ping's
+        # reply, holding at least this gap after the ping and at
+        # most ~0.9 s so a silent server cannot stall the entry
+        self.ping_pair_gap_s = ping_pair_gap_s
+        # genuine reliable-layer retransmission (ENTRY_AUDIT
+        # Finding 3, captures 10/11): while the entry is unjoined,
+        # the identical AUTH pair is re-sent at these offsets after
+        # the first send (capture 11: 447 x4 / 448 x2..3 inside
+        # ~0.5 s; capture 10: re-sends out to +6.9 s)
+        self.pair_resend_offsets_s = tuple(pair_resend_offsets_s)
         self.move_interval_s = move_interval_s
         self.fire105_interval_s = fire105_interval_s
         self.stop_event = stop_event or asyncio.Event()
@@ -560,6 +603,13 @@ class GenuineMatchSession:
         self.jxe_params = jxe_params
         self.key = assignment.key_bytes
         self.mask = assignment.mask or up.DEFAULT_MASK
+        # ENTRY_AUDIT Finding 6: a 0300 whose mask parse found
+        # nothing leaves mask="" and the DEFAULT silently rode the
+        # HELLO — with a wrong mask the server cannot decode the
+        # HELLO at all (the gate-A no-reply signature), and no log
+        # anywhere recorded which mask a leg used. Track the source
+        # so run() logs it per leg; no silent defaults anymore.
+        self._mask_from_assignment = bool(assignment.mask)
         self.tracker = AckTracker()
         self.result = SessionResult(framing="genuine")
         self._queue: asyncio.Queue = asyncio.Queue(maxsize=4000)
@@ -571,6 +621,7 @@ class GenuineMatchSession:
         self._n100 = 0
         self._challenge_answered = False
         self._end_cmd: Optional[int] = None
+        self._pair_t: Optional[float] = None  # when the pair was sent
         # the ping tick clock: random start ~33–37 M, counting
         # UP 2000/s (capture 12 regression)
         self._tick_start = random.randint(*TICK_START_RANGE)
@@ -614,8 +665,23 @@ class GenuineMatchSession:
     def _set_joined(self, source: str):
         if not self.result.joined:
             self.result.joined = True
-            self.log(f"    [joined] server took us into the match "
-                     f"({source}) ✅")
+            if self._pair_t is not None:
+                dt = time.time() - self._pair_t
+                if dt > 7.0:
+                    # seconds after the pair, when every genuine
+                    # burst lands within ~0.2 s — a join this late
+                    # is still inside the window, but worth
+                    # flagging distinctly in the log
+                    self.log(f"    [late join] server took us into "
+                             f"the match at +{dt:.1f}s after the "
+                             f"AUTH pair ({source}) ✅")
+                else:
+                    self.log(f"    [joined] server took us into "
+                             f"the match (+{dt:.1f}s after the "
+                             f"pair, {source}) ✅")
+            else:
+                self.log(f"    [joined] server took us into the "
+                         f"match ({source}) ✅")
         self._joined.set()
 
     # ── packet handling ──────────────────────────────────────────────
@@ -695,6 +761,7 @@ class GenuineMatchSession:
         """Genuine-448 inputs from the assignment itself: the mode
         byte is the 0300's game_mode, the block's first byte its
         map_id (both fall back to the legacy params / 1), the
+        csoversea segment's ending byte its match_mode, the
         server IP is the assignment's host, the device hash is the
         account's own (via auth_params), the ticks are the LOGIN
         moment's .NET ticks (filled in at pair time). block_x is
@@ -706,8 +773,16 @@ class GenuineMatchSession:
         return up.GenuineAuth448Params(
             mode_id=int(mode),
             map_id=int(ex.get("map_id", 1)),
+            match_mode=int(ex.get("match_mode",
+                                  ex.get("slot_byte", 1))),
             region="BD",
             block_x=int(ex.get("block_x", 1)),
+            # csoversea slots: capture-12 copied-shape guesses by
+            # default (ENTRY_DIFF_REPORT §6); ex may override them
+            # (and cs_legacy_frozen) for A/B tests
+            cs_counter=int(ex.get("cs_counter", 4)),
+            cs_session_byte=int(ex.get("cs_session_byte", 0x09)),
+            cs_legacy_frozen=bool(ex.get("cs_legacy_frozen", False)),
             server_ip=self.a.host,
             device_hash=self.params.device_hash,
             ticks=None)   # filled with the login ticks at pair time
@@ -778,11 +853,21 @@ class GenuineMatchSession:
                                       order_id=len(chunks))
         self._next_oid = len(chunks) + 1
         self.log(f"    [448] style=genuine-layout "
-                 f"split=chunks{chunks} tail={tail_len} "
+                 f"token_len={len(token)} "
+                 f"split=chunks{chunks} head={sum(chunks)} "
+                 f"tail={tail_len} "
                  f"447={[len(p) for p in a447s]}B 448={len(a448)}B "
                  f"mode_id={gp.mode_id} map_id={gp.map_id} "
                  f"server_ip={gp.server_ip} "
                  f"version={gp.client_version} csoversea_block=yes")
+        # the exact csoversea segment bytes this leg sends
+        # (ENTRY_DIFF_REPORT §6.4) — so any future refusal or
+        # success can be diffed against precisely what went out
+        seg = up.csoversea_segment_for(gp)
+        self.log(f"    [448] csoversea segment ({len(seg)}B) "
+                 f"counter={gp.cs_counter} "
+                 f"session=0x{gp.cs_session_byte:02x} "
+                 f"legacy_frozen={gp.cs_legacy_frozen}: {seg.hex()}")
         return a447s, a448
 
     # ── main entry ───────────────────────────────────────────────────
@@ -820,13 +905,22 @@ class GenuineMatchSession:
             # 2026-12-04 phone log could not even state the
             # assignment's mode — that gap closes here)
             ex = self.a.extra448 or {}
+            # the mask this leg's HELLO/448 are encoded with, and
+            # where it came from (ENTRY_AUDIT Finding 6): a DEFAULT
+            # fallback means parse_0300 found no mask in the 0300 —
+            # the server then cannot decode our HELLO at all
+            mask_note = (f"mask={self.mask}"
+                         if self._mask_from_assignment else
+                         f"mask={self.mask} (DEFAULT FALLBACK — "
+                         "parse_0300 found no mask in this 0300)")
             self.log(f"    [0300] match_id={self.a.match_id} "
                      f"server={self.a.server} "
                      f"game_mode={ex.get('game_mode', ex.get('mode_id'))} "
                      f"map_id={ex.get('map_id', ex.get('a0'))} "
                      f"match_mode={ex.get('match_mode', ex.get('slot_byte'))} "
                      f"sleep_ms={ex.get('sleep_ms')} "
-                     f"token_len={len(self.a.token)}")
+                     f"token_len={len(self.a.token)} "
+                     f"{mask_note} key_len={len(self.key)}")
             try:
                 a447s, a448 = self._build_pair()
             except ValueError as e:
@@ -898,13 +992,17 @@ class GenuineMatchSession:
 
     async def _entry_and_live(self, a447s: list, a448: bytes):
         """The measured entry, then live play (captures 4–7 §4–§7
-        + E5 corrections): wait out the pre-pair second (inbound
-        keeps being handled), PING, the pair ONCE (447, a few ms,
-        448), then the live loop: PINGs ~1/s on the count-UP tick;
+        + E5 corrections): wait out the pre-pair delay (inbound
+        keeps being handled), PING, wait for the ping's reply
+        (floor ping_pair_gap_s), the pair (447, a few ms, 448),
+        pair retransmissions on the genuine cadence while
+        unjoined, then the live loop: PINGs ~1/s on the count-UP
+        tick;
         once joined, MOVE ~10 Hz, cmd 105 in bursts, cmd 2000
         ~1/s — until the server ends the match (cmd 103), stop,
-        idle, max duration, or the refused verdict (no join burst
-        within refused_window_s of the pair)."""
+        idle (joined legs only), max duration, or the refused
+        verdict (no join burst within refused_window_s of the
+        pair — the late-silence verdict)."""
         pair_at = self._t0 + self.pre_pair_delay_s
         while time.time() < pair_at:
             if self.stop_event.is_set():
@@ -918,6 +1016,30 @@ class GenuineMatchSession:
             if got is not None:
                 self._handle(got[0])
         self._send_ping()
+        ping_t = time.time()
+        # genuine pre-pair timing (ENTRY_AUDIT Finding 4): the pair
+        # leaves 0.25–2.9 s after the pre-pair PING, with the ping's
+        # round-trip complete (~30 ms in the captures) — never in
+        # the same millisecond as the ping, as the old code did.
+        # Wait for a reply handled after the ping, holding at least
+        # ping_pair_gap_s; cap the wait at 0.9 s so a silent server
+        # cannot stall the entry past its window.
+        reply_deadline = ping_t + 0.9
+        while time.time() < reply_deadline:
+            if self.stop_event.is_set():
+                self.result.end_reason = "stop"
+                return
+            if self._end_cmd is not None:
+                self._finish_match_end()
+                return
+            if self._last_recv >= ping_t \
+                    and time.time() - ping_t >= self.ping_pair_gap_s:
+                break
+            got = await self._next_packet(
+                timeout=min(0.05, max(0.0,
+                                      reply_deadline - time.time())))
+            if got is not None:
+                self._handle(got[0])
         # the 447 chunks go back-to-back (capture 12: chunk 2 in
         # the same millisecond as chunk 1); the 448 follows after
         # the pair gap (genuine: +2–31 ms after the last 447)
@@ -926,6 +1048,8 @@ class GenuineMatchSession:
         await self._drain_for(self.pair_gap_s)
         self._send(a448, "AUTH#2 (448)")
         pair_t = time.time()
+        self._pair_t = pair_t
+        resend_idx = 0
 
         next_ping = pair_t + self.ping_interval_s
         next_move = pair_t
@@ -942,16 +1066,20 @@ class GenuineMatchSession:
                 return
             if not self._joined.is_set() \
                     and now - pair_t > self.refused_window_s:
-                # REFUSED verdict: the genuine join burst lands
-                # +12–168 ms after the 448 (E1–E5); capture 10's
-                # refused entries never got one at all. Do not sit
-                # out the idle timeout on a dead entry.
+                # REFUSED verdict (late-silence): the full window
+                # passed with no join burst — the session PINGed
+                # throughout, so a merely-late burst had its
+                # chance to land. Only now is the entry refused.
                 self.result.end_reason = "refused"
                 self.log(f"    [refused] no join burst within "
                          f"{self.refused_window_s:.0f}s of the AUTH "
-                         "pair — entry refused, ending fast")
+                         "pair — late-silence verdict, entry refused")
                 return
-            if now - self._last_recv > self.idle_timeout_s:
+            if self._joined.is_set() \
+                    and now - self._last_recv > self.idle_timeout_s:
+                # the idle backstop guards a JOINED-but-frozen
+                # match only; an unjoined leg is governed by the
+                # refused window above, not by recv silence
                 self.result.end_reason = "idle_timeout"
                 return
             if now - self._t0 > self.max_duration_s:
@@ -963,7 +1091,26 @@ class GenuineMatchSession:
             if now >= next_ping:
                 self._send_ping()
                 next_ping = now + self.ping_interval_s
-            if self._joined.is_set():
+            joined = self._joined.is_set()
+            if not joined \
+                    and resend_idx < len(self.pair_resend_offsets_s) \
+                    and now - pair_t >= \
+                    self.pair_resend_offsets_s[resend_idx]:
+                # genuine reliable-layer retransmission (captures
+                # 10/11, ENTRY_AUDIT Finding 3): while the entry is
+                # unjoined the identical pair goes out again — the
+                # first copy is not the only copy the server sees
+                resend_idx += 1
+                for i, a447 in enumerate(a447s):
+                    self._send(a447, f"AUTH#1 (447) {i + 1}/"
+                                     f"{len(a447s)} "
+                                     f"re-send #{resend_idx}")
+                self._send(a448, f"AUTH#2 (448) re-send "
+                                 f"#{resend_idx}")
+                self.log(f"    [resend] AUTH pair re-sent "
+                         f"#{resend_idx} at +{now - pair_t:.2f}s "
+                         "(no join burst yet — genuine cadence)")
+            if joined:
                 if now >= next_move:
                     self._pos["x"] += random.randint(-2, 2)
                     self._pos["y"] += random.randint(-2, 2)
@@ -975,6 +1122,7 @@ class GenuineMatchSession:
                         "MOVE (2001)")
                     self._move_seq += 1
                     next_move = now + self.move_interval_s
+            if joined:
                 if now >= next_105:
                     self._send(up.pkt_cmd105(
                         self._tick(), self.key, self.mask,
@@ -986,7 +1134,8 @@ class GenuineMatchSession:
                         self.key, self.mask,
                         order_id=self._alloc_oid()), "cmd 2000")
                     next_2000 = now + self.ping_interval_s
-            elif not warned and now - pair_t > self.joined_wait_s:
+            if not joined and not warned \
+                    and now - pair_t > self.joined_wait_s:
                 # only reachable when a caller sets joined_wait_s
                 # below refused_window_s — the verdict itself is
                 # the refused check above
@@ -1016,7 +1165,16 @@ class JxeMatchSession:
     (outer key + crc valid), its INNER cmd decides; otherwise the raw
     little-endian cmd at bytes 2:4 decides — the reference reads it raw,
     and the parse-first rule keeps a framed packet whose body length
-    happens to be 103/107 from faking a match end."""
+    happens to be 103/107 from faking a match end.
+
+    Dialect A/B role (2026-12-05): this session is one of the squad's
+    two entry dialects — the GloryRunner/SquadCoordinator alternation
+    runs the genuine dialect first and hands the next round to this
+    dialect when a full round's genuine legs all failed to join (see
+    squad.SquadCoordinator's entry_dialect). The leg's outcome is
+    logged with a distinct [jxe-dialect] line (server cmd / silence /
+    cap, with rx/tx counts) so a run log makes the dialect's result
+    unmistakable."""
 
     def __init__(self, assignment: MatchAssignment, *, account_id: int,
                  startup: up.JxAuth448Params,
@@ -1042,7 +1200,7 @@ class JxeMatchSession:
         self.endpoint_factory = endpoint_factory
         self.log = log
         self.key = assignment.key_bytes
-        self.result = SessionResult()
+        self.result = SessionResult(framing="jxe")
         self._queue: asyncio.Queue = asyncio.Queue(maxsize=4000)
         self._proto: Optional[_UdpProtocol] = None
         self._transport = None
@@ -1088,7 +1246,11 @@ class JxeMatchSession:
         if not self.result.joined:
             self.result.joined = True
             self.log("    [joined] server is talking to us ✅")
-        return self._end_cmd(pkt, self.key) is not None
+        cmd = self._end_cmd(pkt, self.key)
+        if cmd is not None:
+            self.result.end_cmd = cmd
+            return True
+        return False
 
     async def _next_packet(self, timeout: float):
         try:
@@ -1134,7 +1296,34 @@ class JxeMatchSession:
                     self._transport.close()
             except Exception:
                 pass
+        self._finish()
         return self.result
+
+    def _finish(self):
+        """Settle `played` and log the leg's outcome in the
+        distinct [jxe-dialect] form. Played mirrors the reference's
+        completion semantics: the server talked to us AND the match
+        ran its course — a server end frame (103/107), or traffic
+        followed by silence. A leg the server never answered at all
+        (rx 0) is neither joined nor played."""
+        r = self.result
+        r.played = bool(r.joined and (
+            r.end_cmd is not None
+            or (r.end_reason == "idle_timeout" and r.packets_received > 0)))
+        counts = f"rx {r.packets_received}, tx {r.packets_sent}"
+        if r.end_cmd is not None:
+            line = f"ended by server {r.end_cmd}"
+        elif r.end_reason == "idle_timeout":
+            line = f"ended by {self.idle_timeout_s:g}s silence"
+        elif r.end_reason == "max_duration":
+            line = "ended by duration cap"
+        elif r.end_reason == "stop":
+            line = "ended by stop"
+        elif r.end_reason:
+            line = f"ended: {r.end_reason}"
+        else:
+            line = "ended"
+        self.log(f"    [jxe-dialect] {line} ({counts})")
 
     async def _drain_for(self, seconds: float):
         """Consume server packets during a startup gap (they count as
@@ -1152,6 +1341,11 @@ class JxeMatchSession:
         next_fire = time.time() + random.uniform(*self.fire_interval_s)
         while True:
             now = time.time()
+            if self.result.end_cmd is not None:
+                # an end frame landed during a startup drain — the
+                # match is already over, don't wait out the silence
+                self.result.end_reason = "match_end"
+                return
             if self.stop_event.is_set():
                 self.result.end_reason = "stop"
                 return
@@ -1351,10 +1545,14 @@ class UdpMatchEngine:
             self.log(f"  🏁 match ended: joined={res.joined} reason={res.end_reason} "
                      f"dur={res.duration_s:.0f}s rx={res.packets_received}")
             # A cycle only counts as a played match (rest-gap pacing, fleet
-            # match counts) when the server actually took us into the match:
-            # a join confirmation, or a substantial flow of match packets.
-            # A session that never got in is a failed attempt, not a match.
-            return bool(res.joined or res.packets_received >= 10)
+            # match counts) when the session result itself says played
+            # (joined AND the server ended the match). There is NO
+            # packet-count heuristic: the 2026-12-05 evening phone run
+            # showed legs with rx 12–30 of pure handshake chatter (HELLO
+            # ACK/echo + ping replies, no join burst) being counted as
+            # played matches that never joined. A session that never
+            # got in is a failed attempt, not a match.
+            return bool(res.played)
         finally:
             gw = getattr(assignment, "gateway", None)
             if gw is not None:

@@ -291,10 +291,22 @@ def packet_body(pkt: bytes, header: dict, key: bytes) -> Optional[bytes]:
 
 # ── packet builders ──────────────────────────────────────────────────
 def pkt_hello(player_id, suffix, key, mask):
-    """cmd 1 HELLO: fixed 16-byte "<player_id>_<suffix>" identity block."""
-    data = f"{player_id}_{suffix}".encode()
-    data = data[:16] if len(data) >= 16 else data + b"\x00" * (16 - len(data))
-    body = b"\x10\x00\x00\x00" + data + b"\x00" * 9
+    """cmd 1 HELLO: <len:u32 LE> + "<player_id>_<suffix>" in a
+    fixed 16-byte field + 9x00.
+
+    The length prefix is the identity string's ACTUAL length —
+    the capture-12 re-mine (2026-12-05) verified 8/8 genuine
+    samples (prefix 0f/0e/10 for 15/14/16-char identities) while
+    the identity itself stays zero-padded to the 16-byte field.
+    The old build hardcoded the prefix to 16, so a shorter
+    identity went out claiming length 16. (The wire size does
+    NOT change: capture 12's genuine HELLOs measure 50 B at
+    14/15-char identities too — the divergence was the prefix
+    byte, never the packet size.)"""
+    ident = f"{player_id}_{suffix}".encode()
+    data = ident[:16] if len(ident) >= 16 else \
+        ident + b"\x00" * (16 - len(ident))
+    body = struct.pack("<I", len(ident)) + data + b"\x00" * 9
     # msg_key: the genuine client draws it fresh per packet from
     # 0x5a..0x6d (capture 12) — build_pkt's default does exactly
     # that; the old fixed 0x63 came from a single sample.
@@ -468,8 +480,9 @@ def pkt_auth448(token, key, mask, player_id, match_id, params: Auth448Params,
 # entries (Selim's SB Captures 4–7, 2026-12-04; see
 # CAPTURE_ANALYSIS_2026-12-03.md, addendum "captures 4–7"). This is
 # the layout the real client uses and the match server answers:
-#   * 447/448 split: head = min(1060, token_len − 131) in the 447,
-#     the remaining tail in the 448.
+#   * 447/448 split: the 447 head per auth447_head_len (A/B rule
+#     since 2026-12-05: 1060 above token_len 1160, else 660), the
+#     remaining tail in the 448.
 #   * 448 body: player/match varints, 01, mode byte = the 0300's
 #     game_mode, match varint again, the 23-byte BD/map block
 #     (map_id first byte), version "1.132.21", device_id, the 148 B
@@ -480,32 +493,47 @@ def pkt_auth448(token, key, mask, player_id, match_id, params: Auth448Params,
 # ═════════════════════════════════════════════════════════════════════
 
 GENUINE_CLIENT_VERSION = "1.132.21"  # the genuine 448's version (diff #6)
-GENUINE_TAIL_KEEP = 131              # 447 head = min(1060, len − 131)
+GENUINE_TAIL_KEEP = 131              # legacy constant (the old rule's tail)
 GENUINE_HEAD_MAX = 1060
+GENUINE_HEAD_SMALL = 660
+# A/B (2026-12-05, Lw_Head_Rishu inspection §4.3): the Rishu
+# production split threshold — the 447 head is 1060 only ABOVE it.
+AB447_HEAD_THRESHOLD = 1160
 
 
 def auth447_head_len(token_len: int) -> int:
-    """The measured 447/448 token split (captures 4–7, decrypted and
-    byte-verified): cmd 447 carries token[:head], cmd 448 the tail,
-    with head = min(1060, token_len − 131). 791-char token -> 660;
-    1233/1425/1671-char tokens -> 1060."""
+    """The 447/448 token split — A/B build (2026-12-05): head =
+    1060 when token_len > 1160, else 660 (the Rishu production
+    rule, token_split in Lw_Head_Rishu). The previous rule, head =
+    min(1060, token_len − 131), and this one agree at EVERY
+    genuine sample (791-char token -> 660; 1233/1425/1671-char
+    tokens -> 1060); they diverge only across the unmeasured
+    792–1232 band — exactly where the failing phone entries sit
+    (token_len 956: old head 825, new head 660, i.e. a 682 B 447
+    like the genuine 791-token entry). One live A/B run settles
+    which rule the BD server answers."""
     if token_len <= 0:
         return 0
-    return max(0, min(GENUINE_HEAD_MAX, token_len - GENUINE_TAIL_KEEP))
+    if token_len > AB447_HEAD_THRESHOLD:
+        return GENUINE_HEAD_MAX
+    return min(GENUINE_HEAD_SMALL, token_len)
 
 
 GENUINE_TAIL_MAX = 660   # the 448 tail never exceeds 660 chars
 
 
 def auth447_split(token_len: int):
-    """(447 chunk lengths, 448 tail length) — the FULL genuine split,
+    """(447 chunk lengths, 448 tail length) — the FULL split,
     extended by capture 12 (2026-12-04) for long tokens: the first
-    447 carries min(1060, len − 131); while the remaining tail
+    447 carries auth447_head_len(len) (the A/B rule — see there);
+    while the remaining tail
     would exceed 660, another 447 carries the next 660 chars; the
     448 carries the rest (<= 660). Byte-verified on nine genuine
     entries (captures 4–9 + capture 12): len 1996 -> chunks
     [1060, 660] + tail 276; len 2103 -> [1060, 660] + tail 383;
     len 1671 -> [1060] + tail 611; len 791 -> [660] + tail 131.
+    A/B band (unmeasured): len 956 -> [660] + tail 296 under the
+    new rule (the old rule gave [825] + tail 131).
     (The pre-capture-12 builder sent ONE 447 and put len − 1060
     in the 448 — a 936-char tail for a 1996 token, a shape the
     genuine client never sends.)"""
@@ -544,7 +572,10 @@ class GenuineAuth448Params:
 
     mode_id is the 0300 assignment's game_mode (its field 7) and
     map_id its map_id (field 6) — the genuine client copies both
-    from the assignment, they are not mode presets. server_ip is the
+    from the assignment, they are not mode presets. match_mode is
+    likewise the assignment's match_mode — it surfaces ONLY as the
+    csoversea segment's ending byte (03 <match_mode> 00; capture-12
+    re-mine, 7/7 genuine CS samples). server_ip is the
     assignment's match-server host. device_hash is the account's OWN
     stable 64-hex device identity (same per-account rule as
     pkt_auth448: required, no default). ticks is the LOGIN moment's
@@ -557,6 +588,7 @@ class GenuineAuth448Params:
     the fields stay so existing callers keep working."""
     mode_id: int = 1
     map_id: int = 1
+    match_mode: int = 1
     region: str = "BD"
     block_x: int = 1
     client_version: str = GENUINE_CLIENT_VERSION
@@ -567,6 +599,78 @@ class GenuineAuth448Params:
     small_head_last: int = 0
     ticks: Optional[int] = None
     token_tail_len: Optional[int] = None
+    # csoversea segment parameters (ENTRY_DIFF_REPORT §6, 2026-12-07):
+    # the segment is client-generated AnoSDK state — NOT derivable
+    # from the assignment, token, match_id or login material — so
+    # these are copied-shape GUESSES from the freshest genuine
+    # session on record (capture 12, 2026-12-04 evening: counter
+    # 04 in all four entries, session byte 09). cs_legacy_frozen
+    # restores the pre-fix frozen JX segment for A/B tests.
+    cs_counter: int = 4
+    cs_session_byte: int = 0x09
+    cs_legacy_frozen: bool = False
+
+
+# ── csoversea segment, genuine shape (ENTRY_DIFF_REPORT §3/§6) ─────
+# The segment at 448-body offset 68: `ca 01` + the constant AnoSDK
+# stronghold server-list string (103 B, identical in all 10 genuine
+# samples and in the JX struct), then a per-SESSION counter byte
+# (offset 105), zero-runs with 01 flag bytes, a ONE-byte session
+# value (offset 125 in the no-fragment form), and the ending
+# 03 <match_mode> 00. Genuine no-fragment segments measure 136 B.
+#
+# The pre-fix builder emitted the frozen JX struct (137 B): the same
+# constant regions, but a foreign session's counter (00), NO session
+# byte — instead a 2-byte varint `ae 06` (814) at offset 125 that
+# appears in NO genuine sample, making every body 1 byte too long.
+#
+# This template is the JX struct's byte layout with exactly that
+# structural error removed (ae 06 -> one byte) and the three slots
+# parameterised. The zero-run pattern is still the JX sample's —
+# genuine flag positions vary slightly per match (capture-12 A1 vs
+# A2) and A1's full hex was never published, so the template is a
+# genuine SHAPE, not a byte-copy of a genuine segment. The optional
+# per-match fragment (present in 6/10 genuine samples) is NOT
+# synthesised: the genuine client omits it in 4/10, so absence is a
+# genuine shape (report §6, "what NOT to do").
+GENUINE_CSOVERSEA_TEMPLATE = bytes.fromhex(
+    "ca0163736f7665727365612e7374726f6e67686f6c642e66726565666972656d6f62696c652e"
+    "636f6d3b302e302e302e303b33342e3132362e37362e34353b33342e38372e3137372e31343b"
+    "33342e38372e3137302e3233303b33352e3138352e3138332e35370000040000000100000000"
+    "00000000000000000100000900000100000000030000")
+CS_COUNTER_OFFSET = 105     # per-session counter byte
+CS_SESSION_OFFSET = 125     # one-byte session value (no-fragment form)
+assert len(GENUINE_CSOVERSEA_TEMPLATE) == 136
+
+
+def build_csoversea_segment(counter: int, session_byte: int,
+                            match_mode: int) -> bytes:
+    """The 136-byte genuine-shaped csoversea segment: the template
+    with its three slots filled — counter (offset 105), the
+    one-byte session value (offset 125) and the ending
+    03 <match_mode> 00. The values are copied-shape guesses from
+    capture 12, NOT derivations (no source in the assignment,
+    token, match_id, timestamps or login material produces them —
+    ENTRY_DIFF_REPORT §3)."""
+    seg = bytearray(GENUINE_CSOVERSEA_TEMPLATE)
+    seg[CS_COUNTER_OFFSET] = int(counter) & 0xFF
+    seg[CS_SESSION_OFFSET] = int(session_byte) & 0xFF
+    seg[-2] = int(match_mode) & 0xFF
+    return bytes(seg)
+
+
+def csoversea_segment_for(params: GenuineAuth448Params) -> bytes:
+    """The exact csoversea segment pkt_auth448_genuine will embed
+    for these params — the single source of truth, so per-leg logs
+    (match_session._build_pair) show precisely what was sent.
+    cs_legacy_frozen=True selects the pre-fix frozen JX struct
+    (137 B, only its ending patched) for A/B tests."""
+    if params.cs_legacy_frozen:
+        return (JX_CSOVERSEA_STRUCT[:-2]
+                + bytes([params.match_mode & 0xFF, 0x00]))
+    return build_csoversea_segment(params.cs_counter,
+                                   params.cs_session_byte,
+                                   params.match_mode)
 
 
 def pkt_auth448_genuine(token, key, mask, player_id, match_id,
@@ -584,9 +688,10 @@ def pkt_auth448_genuine(token, key, mask, player_id, match_id,
     then the single 02 00. The pre-audit builder emitted the
     frozen ticks AND a second (ping-clock) ticks AND a second
     02 00 AND a modelled [0,0,0,small_pre] word — four divergences
-    in one region, all removed. The struct's own bytes still vary
-    between genuine sessions in ways not yet attributed (see the
-    Part A report); the JX struct bytes are kept as the constant."""
+    in one region, all removed. The csoversea segment itself is
+    built from the genuine-shaped template (build_csoversea_segment
+    — ENTRY_DIFF_REPORT §6, 2026-12-07); the pre-fix frozen JX
+    struct remains available via params.cs_legacy_frozen for A/B."""
     if not params.device_hash:
         raise ValueError(
             "cmd 448 (genuine) requires the account's own device_hash "
@@ -608,6 +713,16 @@ def pkt_auth448_genuine(token, key, mask, player_id, match_id,
     tail = token[len(token) - tail_len:] if tail_len else ""
     ticks = params.ticks if params.ticks is not None else \
         _login_ticks_now()
+    # csoversea segment: genuine-shaped template + the params'
+    # counter / session-byte slots, ending 03 <match_mode> 00
+    # (capture-12 re-mine: 7/7 CS samples end 03 06 00, the byte
+    # being the assignment's match_mode 6). The counter and
+    # session byte are genuine-client-generated AnoSDK state —
+    # NOT derivable from anything we receive (ENTRY_DIFF_REPORT
+    # §3) — so they ride as copied-shape guesses from capture 12.
+    # cs_legacy_frozen=True restores the frozen JX struct (only
+    # its ending patched) for A/B tests.
+    csoversea = csoversea_segment_for(params)
     body = (
         varint(int(player_id))
         + varint(int(match_id))
@@ -617,7 +732,7 @@ def pkt_auth448_genuine(token, key, mask, player_id, match_id,
                               params.block_x)
         + zigzag_str(params.client_version)
         + zigzag_str(params.device_id)
-        + JX_CSOVERSEA_STRUCT
+        + csoversea
         + zz_int(int(ticks)) + M448_TAIL
         + zigzag_str(str(params.server_ip).split(":")[0])
         + zigzag_str(_dh.lower().zfill(64))

@@ -19,9 +19,11 @@ and the guild bot's formation flow:
   the start packet, and live round (clean shot 2, 2026-12-03
   ~08:02) showed the leader's start alone earns only the LEADER a
   0300 — -> the server pushes a 0300 to EACH member's own gateway
-  connection -> each member plays its UDP match via the existing
-  JxeMatchSession while its presence session (and therefore the
-  gateway TCP) stays open.
+  connection -> each member plays its UDP match (in the
+  coordinator's entry dialect — JxeMatchSession by default, the
+  genuine-dialect GenuineMatchSession when entry_dialect says so)
+  while its presence session (and therefore the gateway TCP) stays
+  open.
 
 There is no team StartMatch packet: the start is the tiny cmd-9
 envelope and the group context is server-side state on the leader's
@@ -49,8 +51,29 @@ import time
 from typing import Optional
 
 from . import team_proto, udp_proto as up
-from .match_session import MODE_PRESETS, JxeMatchSession
+from .match_session import (MODE_PRESETS, GenuineMatchSession,
+                            JxeMatchSession, SessionResult,
+                            device_identity)
 from .team_session import PresenceSession
+
+_GENUINE_KW = ("ping_interval_s", "idle_timeout_s", "hello_window_s",
+               "joined_wait_s", "refused_window_s", "auth_resend_s",
+               "max_duration_s",
+               "pre_pair_delay_s", "pair_gap_s", "ping_pair_gap_s",
+               "pair_resend_offsets_s", "move_interval_s",
+               "endpoint_factory", "auth448_style", "jxe_params",
+               "genuine_params")
+
+# session_kwargs a JXE-dialect leg accepts (JxeMatchSession's own
+# timing knobs; the dialect has no challenge/pair machinery, so the
+# genuine-only names never reach it)
+_JXE_KW = ("ping_interval_s", "fire_interval_s", "idle_timeout_s",
+           "max_duration_s", "hello_gap_s", "auth_gap_s",
+           "endpoint_factory", "stop_event")
+
+
+def _pick(kwargs: dict, names) -> dict:
+    return {k: v for k, v in kwargs.items() if k in names}
 
 
 class SquadCoordinator:
@@ -59,6 +82,16 @@ class SquadCoordinator:
     The cycle runs over the members that actually come online
     (partial team, fix round 3): with >= 2 online the online subset
     plays; offline members are flagged `skipped` in member_state.
+
+    Match legs run in one of two entry dialects (entry_dialect):
+    "genuine" — the capture-audited mask-framing entry — or "jxe"
+    — the sv_frame/TEA dialect entry (JxeMatchSession). This
+    coordinator's historical default is "jxe" (every live cycle so
+    far ran it, run_squad_live included); a caller driving repeated
+    cycles alternates dialects across cycles with
+    all_legs_failed_to_join(), exactly as the phone tool's
+    GloryRunner does (genuine first there, flip on an all-failed
+    round).
     """
 
     def __init__(self, members, *, region: str = "BD", log=print,
@@ -72,6 +105,8 @@ class SquadCoordinator:
                  start_timeout_s: float = 10.0,
                  start_hold_s: float = 50.0,
                  session_kwargs: Optional[dict] = None,
+                 entry_dialect: str = "jxe",
+                 device_profiles: Optional[dict] = None,
                  previous_team_token: Optional[str] = None,
                  presessions: Optional[dict] = None):
         if len(members) != 4:
@@ -92,6 +127,19 @@ class SquadCoordinator:
         # (queue hold, 2026-12-05 — see _ready_and_start)
         self.start_hold_s = float(start_hold_s)
         self.session_kwargs = dict(session_kwargs or {})
+        # the UDP entry dialect for this cycle's match legs (see
+        # the class docstring): "jxe" keeps this coordinator's
+        # historical behaviour; "genuine" runs the capture-audited
+        # mask-framing entry instead
+        self.entry_dialect = str(entry_dialect or "jxe").lower()
+        if self.entry_dialect not in ("genuine", "jxe"):
+            raise ValueError(
+                f"unknown entry_dialect {entry_dialect!r}")
+        # account_id -> {"device_id", "model"} for the genuine
+        # dialect's cmd-448 device identity derivation (the
+        # account's own stable login profile); empty = the shared
+        # default profile, as in the phone coordinator
+        self.device_profiles = dict(device_profiles or {})
         # the team token the PREVIOUS round played in (carried
         # across coordinators by the caller): a create returning it
         # again means the zombie team survived — see _form_team
@@ -323,6 +371,17 @@ class SquadCoordinator:
     def _any_match_joined(self) -> bool:
         return any(res is not None and res.joined
                    for res in self.session_results.values())
+
+    def all_legs_failed_to_join(self) -> bool:
+        """The entry-dialect verdict for this cycle: at least one
+        match leg actually ran AND not one of them joined — the
+        signal a multi-cycle caller alternates the entry dialect
+        on (mirrors the phone coordinator). A cycle with no legs
+        at all (formation/start failure) is NOT an entry verdict
+        and never flips the dialect."""
+        if not self.session_results:
+            return False
+        return not self._any_match_joined()
 
     async def _cleanup_team(self):
         """Leave the team on every active member's session
@@ -704,6 +763,103 @@ class SquadCoordinator:
             except asyncio.TimeoutError:
                 pass
 
+    # ── match play ───────────────────────────────────────────────────
+    def _genuine_params(self, aid: int, login: dict, assignment):
+        """cmd-448 params for the genuine (mask-framing) session:
+        mode fields from the BR preset with 0300-carried overrides
+        (the _merged_mode_fields rule), device identity derived
+        from the account's OWN stable login profile. Mirrors the
+        phone coordinator's construction."""
+        merged = dict(MODE_PRESETS["br"])
+        for k in ("a0", "mode_id", "slot_byte", "room_x"):
+            if k in assignment.extra448:
+                merged[k] = assignment.extra448[k]
+        overridden = [k for k in ("a0", "mode_id", "slot_byte",
+                                  "room_x")
+                      if k in assignment.extra448]
+        self.log(f"  [squad] 448 fields for {aid}: "
+                 f"mode_id={merged.get('mode_id')} "
+                 f"a0={merged.get('a0')} "
+                 f"slot={merged.get('slot_byte')} "
+                 "(source: BR preset"
+                 + (f" + 0300 override {overridden}"
+                    if overridden else "")
+                 + ")")
+        profile = self.device_profiles.get(aid) or {
+            "device_id": "2019121229", "model": ""}
+        device_hash, fingerprint = device_identity(
+            login.get("uid") or aid, profile)
+        return up.Auth448Params(
+            mode_id=int(merged.get("mode_id", 1)),
+            a0=int(merged.get("a0", 0x1A)),
+            a_p=int(merged.get("a_p", 2)),
+            room_x=int(merged.get("room_x", 3)),
+            a_last=merged.get("a_last"),
+            pre=int(merged.get("pre", 0x09)),
+            head_last=int(merged.get("head_last", 0)),
+            slot_byte=int(merged.get("slot_byte", 0x05)),
+            client_version=self.version,
+            device_id="2019121229",
+            device_hash=device_hash,
+            device_fingerprint=fingerprint,
+            client_ip=str(login.get("ip") or "127.0.0.1"),
+            hot_update_url="",
+            login_ticks=(up.login_ticks_at(int(login["ts"]))
+                         if login.get("ts") else None))
+
+    def _genuine448_params(self, aid: int, login: dict, assignment):
+        """cmd-448 params for the GENUINE layout (captures 4–7):
+        mode byte = the 0300's game_mode, block's first byte its
+        map_id, the csoversea ending byte its match_mode, server
+        IP = the assignment's host, device hash = the account's
+        OWN stable identity, ticks = the LOGIN moment's .NET ticks
+        when the login carries its time seal. Mirrors the phone
+        coordinator's construction."""
+        ex = assignment.extra448 or {}
+        mode = ex.get("game_mode", ex.get(
+            "mode_id", MODE_PRESETS["br"].get("mode_id", 1)))
+        profile = self.device_profiles.get(aid) or {
+            "device_id": "2019121229", "model": ""}
+        device_hash, _fp = device_identity(
+            login.get("uid") or aid, profile)
+        return up.GenuineAuth448Params(
+            mode_id=int(mode),
+            map_id=int(ex.get("map_id", 1)),
+            match_mode=int(ex.get("match_mode",
+                                  ex.get("slot_byte", 1))),
+            region=self.region,
+            block_x=int(ex.get("block_x", 1)),
+            # csoversea slots (ENTRY_DIFF_REPORT §6): capture-12
+            # guesses by default; extra448 may override for A/B
+            cs_counter=int(ex.get("cs_counter", 4)),
+            cs_session_byte=int(ex.get("cs_session_byte", 0x09)),
+            cs_legacy_frozen=bool(ex.get("cs_legacy_frozen", False)),
+            server_ip=assignment.host,
+            device_hash=device_hash,
+            ticks=(up.login_ticks_at(int(login["ts"]))
+                   if login.get("ts") else None))
+
+    def _jxe_params(self, login: dict, assignment):
+        """cmd-448 startup params for the JXE dialect, per the
+        JXE GLORY V3 inspection (2026-12-05): block_val is the
+        0300's f5.1 (the assignment's match_id), the mode varint
+        is the 0300's game_mode (BR = 1), the version string is
+        the dialect's own "1.132.21"
+        (udp_proto.GENUINE_CLIENT_VERSION, NOT the login pin),
+        and NO access token rides — the reference's uid/password
+        path passes none. Mirrors the phone coordinator."""
+        ex = assignment.extra448 or {}
+        return up.JxAuth448Params(
+            block_val=int(ex.get("block") or assignment.match_id),
+            mode_id=int(ex.get("game_mode") or ex.get("mode_id")
+                        or MODE_PRESETS["br"].get("mode_id", 1)),
+            map_id=int(ex.get("map_id") or 1),
+            region=self.region,
+            client_version=up.GENUINE_CLIENT_VERSION,
+            device_id="2019121229",
+            server_ip=assignment.host,
+            access_token="")
+
     async def _play_matches(self):
         async def _one(aid):
             st = self.member_state[aid]
@@ -711,33 +867,43 @@ class SquadCoordinator:
             if assignment is None:
                 return
             login = self._login_of(aid)
-            # cmd-448 startup params — mirrors
-            # UdpMatchEngine._jx_startup_params for mode "br"
-            # (runner_session_test.py builds them the same way)
-            mode_id = int(MODE_PRESETS["br"].get("mode_id", 1))
-            if "mode_id" in assignment.extra448:
-                mode_id = int(assignment.extra448["mode_id"])
-            startup = up.JxAuth448Params(
-                block_val=int(assignment.extra448.get(
-                    "block", assignment.match_id)),
-                mode_id=mode_id,
-                map_id=1,
-                region=self.region,
-                client_version=self.version,
-                device_id="2019121229",
-                server_ip=assignment.host,
-                access_token=str(login.get("access_token") or ""))
-            sess = JxeMatchSession(
-                assignment, account_id=aid, startup=startup,
-                log=self.log, **self.session_kwargs)
             self.log(f"  [squad] 🎮 {aid} joining match "
                      f"{assignment.match_id} on {assignment.server} "
+                     f"[{self.entry_dialect} dialect] "
                      "(presence held open)")
-            res = await sess.run()
+            res = None
+            try:
+                if self.entry_dialect == "jxe":
+                    sess = JxeMatchSession(
+                        assignment, account_id=aid,
+                        startup=self._jxe_params(login, assignment),
+                        log=self.log,
+                        **_pick(self.session_kwargs, _JXE_KW))
+                else:
+                    kw = _pick(self.session_kwargs, _GENUINE_KW)
+                    kw.setdefault("genuine_params",
+                                  self._genuine448_params(
+                                      aid, login, assignment))
+                    kw.setdefault("jxe_params",
+                                  self._jxe_params(login, assignment))
+                    sess = GenuineMatchSession(
+                        assignment, account_id=aid,
+                        auth_params=self._genuine_params(
+                            aid, login, assignment),
+                        log=self.log, **kw)
+                res = await sess.run()
+            except Exception as e:
+                self.log(f"  [squad] match session error for "
+                         f"{aid}: {e}")
+                if res is None:
+                    res = SessionResult(end_reason=f"error:{e}"[:80])
             st["session_result"] = res
             self.session_results[aid] = res
             self.log(f"  [squad] 🏁 {aid} match ended: "
-                     f"joined={res.joined} reason={res.end_reason} "
+                     f"joined={res.joined} "
+                     f"played={getattr(res, 'played', False)} "
+                     f"reason={res.end_reason} "
+                     f"path={res.framing or '?'} "
                      f"tx={res.packets_sent} rx={res.packets_received}")
 
         await asyncio.gather(

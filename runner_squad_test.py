@@ -27,9 +27,14 @@ FLOW (mirrors levelbot/clean_shot2.py, the staggered local shot)
      re-auths): leader creates, invites cycle, members accept, all
      ready, EVERY member sends the start packet, the server pushes
      a 0300 to each member's own connection.
-  4. each assigned member plays its JxeMatchSession CONCURRENTLY
-     with its presence connection held open (the coordinator does
-     this itself); per-member UDP tx/rx land in the result block.
+  4. each assigned member plays its GenuineMatchSession
+     CONCURRENTLY with its presence connection held open (the
+     coordinator does this itself); per-member UDP tx/rx land in
+     the result block. The entry dialect is pinned to "genuine"
+     EXPLICITLY: run #7 (2026-12-07) silently inherited the
+     coordinator's "jxe" default — the dialect A/B-proven dead on
+     2026-12-05 (42 legs, rx=0) — so its UDP leg never tested the
+     genuine pair at all (ENTRY_AUDIT_2026-12-07.md, Finding 1).
 
 EXP readback is impossible from a minimal bundle (no enc_login to
 replay GetLoginData with) — the result block is the deliverable.
@@ -227,13 +232,23 @@ async def run_squad(members):
         return None
 
     pin = members[0]["remote_version"]
+    log("  [squad-runner] entry dialect: genuine (explicit — "
+        "run #7's silent jxe default is not repeated)")
     coord = SquadCoordinator(
         members, presessions=presessions, version=pin,
+        entry_dialect="genuine",
         session_kwargs={
             # the single-account runner test's session parameters
             "ping_interval_s": 3.0,
             "idle_timeout_s": 30.0,
             "max_duration_s": MAX_MATCH_S,
+            # genuine entry timing (ENTRY_AUDIT Findings 3/4):
+            # pair ~1.6 s after session start, >= 0.35 s after
+            # the pre-pair PING with its reply in hand; the pair
+            # retransmits on the genuine cadence while unjoined
+            "pre_pair_delay_s": 1.6,
+            "ping_pair_gap_s": 0.35,
+            "pair_resend_offsets_s": (0.3, 0.6, 1.2, 2.4),
         })
     assignments = await coord.run()
     return coord, assignments
