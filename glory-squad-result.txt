@@ -3,37 +3,37 @@ member 19303199182 (uid 8520004630):
   online:   True
   invited:  False
   accepted: False
-  0300:     yes (match 2129819636339460096 on 43.173.171.40:10016)
-  udp_tx:   22
+  0300:     yes (match 2129857931039623168 on 43.173.170.241:10016)
+  udp_tx:   5
   udp_rx:   0
   joined:   False
-  end:      idle_timeout (30s)
+  end:      no_reply (10s)
 member 19303244184 (uid 8520034186):
   online:   True
   invited:  True
   accepted: True
-  0300:     yes (match 2129819636339460096 on 43.173.171.40:10016)
-  udp_tx:   22
-  udp_rx:   0
+  0300:     yes (match 2129857931039623168 on 43.173.170.241:10016)
+  udp_tx:   16
+  udp_rx:   18
   joined:   False
-  end:      idle_timeout (30s)
+  end:      refused (12s)
 member 19303279174 (uid 8520054245):
   online:   True
   invited:  True
   accepted: True
-  0300:     yes (match 2129819636339460096 on 43.173.171.40:10016)
-  udp_tx:   23
+  0300:     yes (match 2129857931039623168 on 43.173.170.241:10016)
+  udp_tx:   5
   udp_rx:   0
   joined:   False
-  end:      idle_timeout (30s)
+  end:      no_reply (10s)
 member 19303303335 (uid 8520063250):
   online:   True
   invited:  True
   accepted: True
-  0300:     yes (match 2129819636339460096 on 43.173.171.40:10016)
-  udp_tx:   22
-  udp_rx:   0
+  0300:     yes (match 2129857931039623168 on 43.173.170.241:10016)
+  udp_tx:   16
+  udp_rx:   10
   joined:   False
-  end:      idle_timeout (30s)
+  end:      refused (12s)
 members_with_0300: 4/4
-verdict: TEAM FLOW WORKS — 4 members assigned, total UDP rx=0 — assignments landed but the match servers stayed silent
+verdict: TEAM FLOW WORKS — 4 members assigned, total UDP rx=28 ✅ the match servers talk back to the whole squad
